@@ -1,0 +1,655 @@
+//! End-to-end tests: the real router against a fake OpenID provider (real RSA
+//! signatures, PKCE and nonce checks) and a fake Headscale REST API.
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use axum::{
+    Form, Json, Router,
+    body::Body,
+    extract::{Path, State},
+    http::{HeaderMap, Request, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
+use headscale_selfservice::{AppState, Config, config::OidcConfig, router};
+use http_body_util::BodyExt;
+use jsonwebtoken::{Algorithm, EncodingKey, Header};
+use rsa::{PrivateKey, pkcs1::EncodeRsaPrivateKey, traits::PublicKeyParts};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tower::ServiceExt;
+use url::Url;
+
+const CLIENT_ID: &str = "headscale";
+const CLIENT_SECRET: &str = "client-secret";
+const API_KEY: &str = "test-api-key";
+const PUBLIC: &str = "https://hs.example.test/devices";
+const ORIGIN: &str = "https://hs.example.test";
+
+// ------------------------------------------------------------ fake provider
+
+struct Signer {
+    encoding: EncodingKey,
+    jwk: Value,
+}
+
+/// One 2048-bit key for the whole test binary: generation is slow in debug.
+fn signer() -> &'static Signer {
+    static SIGNER: OnceLock<Signer> = OnceLock::new();
+    SIGNER.get_or_init(|| {
+        let key = PrivateKey::new(&mut getrandom::SysRng, 2048).expect("generate RSA key");
+        let der = key.to_pkcs1_der().expect("encode RSA key");
+        Signer {
+            encoding: EncodingKey::from_rsa_der(der.as_bytes()),
+            jwk: json!({
+                "kty": "RSA",
+                "use": "sig",
+                "alg": "RS256",
+                "kid": "test-key",
+                "n": URL_SAFE_NO_PAD.encode(key.n_bytes()),
+                "e": URL_SAFE_NO_PAD.encode(key.e_bytes()),
+            }),
+        }
+    })
+}
+
+struct Grant {
+    nonce: String,
+    challenge: String,
+    redirect_uri: String,
+    subject: String,
+    groups: Vec<String>,
+    /// Lets a test make the provider misbehave.
+    claims_override: Value,
+}
+
+struct Idp {
+    issuer: String,
+    grants: Mutex<HashMap<String, Grant>>,
+}
+
+async fn discovery(State(idp): State<Arc<Idp>>) -> Json<Value> {
+    Json(json!({
+        "issuer": idp.issuer,
+        "authorization_endpoint": format!("{}/authorize", idp.issuer),
+        "token_endpoint": format!("{}/token", idp.issuer),
+        "jwks_uri": format!("{}/jwks", idp.issuer),
+        "code_challenge_methods_supported": ["S256"],
+        "id_token_signing_alg_values_supported": ["RS256"],
+    }))
+}
+
+async fn jwks() -> Json<Value> {
+    Json(json!({ "keys": [signer().jwk.clone()] }))
+}
+
+async fn token(
+    State(idp): State<Arc<Idp>>,
+    headers: HeaderMap,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let expected = format!("Basic {}", STANDARD.encode(format!("{CLIENT_ID}:{CLIENT_SECRET}")));
+    if headers.get(header::AUTHORIZATION).and_then(|value| value.to_str().ok()) != Some(expected.as_str()) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "invalid_client"}))).into_response();
+    }
+    let Some(grant) = form.get("code").and_then(|code| idp.grants.lock().unwrap().remove(code)) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid_grant"}))).into_response();
+    };
+    let verifier = form.get("code_verifier").cloned().unwrap_or_default();
+    if URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())) != grant.challenge
+        || form.get("redirect_uri") != Some(&grant.redirect_uri)
+        || form.get("grant_type").map(String::as_str) != Some("authorization_code")
+    {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid_grant"}))).into_response();
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let mut claims = json!({
+        "iss": idp.issuer,
+        "sub": grant.subject,
+        "aud": CLIENT_ID,
+        "exp": now + 300,
+        "iat": now,
+        "nonce": grant.nonce,
+        "preferred_username": grant.subject.trim_end_matches("-sub"),
+        "groups": grant.groups,
+    });
+    if let Value::Object(overrides) = grant.claims_override {
+        for (key, value) in overrides {
+            claims[key] = value;
+        }
+    }
+    let mut header = Header::new(Algorithm::RS256);
+    header.kid = Some("test-key".into());
+    let id_token = jsonwebtoken::encode(&header, &claims, &signer().encoding).unwrap();
+    Json(json!({ "access_token": "opaque", "token_type": "Bearer", "id_token": id_token })).into_response()
+}
+
+// ----------------------------------------------------------- fake Headscale
+
+#[derive(Default)]
+struct Hs {
+    users: Mutex<Vec<Value>>,
+    nodes: Mutex<Vec<Value>>,
+    /// Every mutation Headscale received, e.g. `rename 10 work-laptop`.
+    calls: Mutex<Vec<String>>,
+}
+
+fn authorized(headers: &HeaderMap) -> bool {
+    headers.get(header::AUTHORIZATION).and_then(|value| value.to_str().ok())
+        == Some(&format!("Bearer {API_KEY}"))
+}
+
+fn not_found() -> Response {
+    (StatusCode::NOT_FOUND, Json(json!({"code": 5, "message": "node not found"}))).into_response()
+}
+
+async fn hs_users(State(hs): State<Arc<Hs>>, headers: HeaderMap) -> Response {
+    if !authorized(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    Json(json!({ "users": *hs.users.lock().unwrap() })).into_response()
+}
+
+async fn hs_nodes(State(hs): State<Arc<Hs>>, headers: HeaderMap) -> Response {
+    if !authorized(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    Json(json!({ "nodes": *hs.nodes.lock().unwrap() })).into_response()
+}
+
+async fn hs_node(State(hs): State<Arc<Hs>>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    if !authorized(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match hs.nodes.lock().unwrap().iter().find(|node| node["id"] == id.as_str()) {
+        Some(node) => Json(json!({ "node": node })).into_response(),
+        None => not_found(),
+    }
+}
+
+async fn hs_delete(State(hs): State<Arc<Hs>>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    if !authorized(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let mut nodes = hs.nodes.lock().unwrap();
+    let before = nodes.len();
+    nodes.retain(|node| node["id"] != id.as_str());
+    if nodes.len() == before {
+        return not_found();
+    }
+    hs.calls.lock().unwrap().push(format!("delete {id}"));
+    Json(json!({})).into_response()
+}
+
+async fn hs_rename(
+    State(hs): State<Arc<Hs>>,
+    headers: HeaderMap,
+    Path((id, name)): Path<(String, String)>,
+) -> Response {
+    if !authorized(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let mut nodes = hs.nodes.lock().unwrap();
+    if nodes.iter().any(|node| node["givenName"] == name.as_str() && node["id"] != id.as_str()) {
+        // What Headscale 0.29 sends for a taken name: a plain error, so code 2 and HTTP 500.
+        let message = format!("node name is not unique: {name}");
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"code": 2, "message": message})))
+            .into_response();
+    }
+    let Some(node) = nodes.iter_mut().find(|node| node["id"] == id.as_str()) else {
+        return not_found();
+    };
+    node["givenName"] = json!(name);
+    hs.calls.lock().unwrap().push(format!("rename {id} {name}"));
+    Json(json!({ "node": node })).into_response()
+}
+
+async fn hs_expire(State(hs): State<Arc<Hs>>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    if !authorized(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if !hs.nodes.lock().unwrap().iter().any(|node| node["id"] == id.as_str()) {
+        return not_found();
+    }
+    hs.calls.lock().unwrap().push(format!("expire {id}"));
+    Json(json!({})).into_response()
+}
+
+// ------------------------------------------------------------------ harness
+
+struct World {
+    app: Router,
+    idp: Arc<Idp>,
+    hs: Arc<Hs>,
+}
+
+async fn serve(app: Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{address}")
+}
+
+fn user(id: &str, name: &str, provider: &str, provider_id: &str) -> Value {
+    json!({ "id": id, "name": name, "provider": provider, "providerId": provider_id, "email": "", "displayName": "" })
+}
+
+fn node(id: &str, given_name: &str, owner: &Value, tags: &[&str]) -> Value {
+    json!({
+        "id": id,
+        "name": format!("{given_name}-host"),
+        "givenName": given_name,
+        "user": owner,
+        "ipAddresses": [format!("100.64.0.{id}")],
+        "online": true,
+        "lastSeen": "2026-12-23T10:15:30.123Z",
+        "expiry": "0001-01-01T00:00:00Z",
+        "tags": tags,
+    })
+}
+
+async fn world() -> World {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer = format!("http://{}", listener.local_addr().unwrap());
+    let idp = Arc::new(Idp { issuer: issuer.clone(), grants: Mutex::new(HashMap::new()) });
+    let idp_app = Router::new()
+        .route("/.well-known/openid-configuration", get(discovery))
+        .route("/jwks", get(jwks))
+        .route("/token", post(token))
+        .with_state(idp.clone());
+    tokio::spawn(async move { axum::serve(listener, idp_app).await.unwrap() });
+
+    let alice = user("1", "alice", "oidc", &format!("{issuer}/alice-sub"));
+    let bob = user("2", "bob", "oidc", &format!("{issuer}/bob-sub"));
+    // A pre-OIDC CLI user with the same name: must never be matched by name.
+    let legacy = user("3", "alice", "", "");
+    let hs = Arc::new(Hs::default());
+    *hs.nodes.lock().unwrap() = vec![
+        node("10", "alice-laptop", &alice, &[]),
+        // Headscale's get-node shows a tagged node's creator as its user.
+        node("11", "build-server", &alice, &["tag:server"]),
+        node("12", "bob-phone", &bob, &[]),
+        node("13", "old-desktop", &legacy, &[]),
+    ];
+    *hs.users.lock().unwrap() = vec![alice, bob, legacy];
+    let hs_app = Router::new()
+        .route("/api/v1/user", get(hs_users))
+        .route("/api/v1/node", get(hs_nodes))
+        .route("/api/v1/node/{id}", get(hs_node).delete(hs_delete))
+        .route("/api/v1/node/{id}/rename/{name}", post(hs_rename))
+        .route("/api/v1/node/{id}/expire", post(hs_expire))
+        .with_state(hs.clone());
+    let hs_url = serve(hs_app).await;
+
+    let config = Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        public_url: Url::parse(PUBLIC).unwrap(),
+        oidc: OidcConfig {
+            issuer,
+            client_id: CLIENT_ID.into(),
+            client_secret: CLIENT_SECRET.into(),
+            allowed_groups: vec!["tailnet".into()],
+            signing_algorithm: Algorithm::RS256,
+        },
+        headscale_url: Url::parse(&hs_url).unwrap(),
+        headscale_api_key: API_KEY.into(),
+        login_server: ORIGIN.into(),
+        session_key: vec![7; 64],
+        session_ttl: Duration::from_secs(3600),
+    };
+    World { app: router(AppState::new(config).unwrap()), idp, hs }
+}
+
+struct Reply {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: String,
+}
+
+impl Reply {
+    fn location(&self) -> &str {
+        self.headers.get(header::LOCATION).and_then(|value| value.to_str().ok()).unwrap_or("")
+    }
+
+    fn csrf(&self) -> String {
+        let marker = r#"name="csrf" value=""#;
+        let start = self.body.find(marker).expect("page has a CSRF field") + marker.len();
+        self.body[start..].split('"').next().unwrap().to_owned()
+    }
+}
+
+/// Keeps cookies between requests, like a browser would.
+struct Browser {
+    app: Router,
+    cookies: HashMap<String, String>,
+}
+
+impl Browser {
+    fn new(world: &World) -> Self {
+        Self { app: world.app.clone(), cookies: HashMap::new() }
+    }
+
+    async fn send(&mut self, mut request: Request<Body>) -> Reply {
+        if !self.cookies.is_empty() {
+            let cookie = self
+                .cookies
+                .iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            request.headers_mut().insert(header::COOKIE, cookie.parse().unwrap());
+        }
+        let response = self.app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        for set_cookie in headers.get_all(header::SET_COOKIE) {
+            let text = set_cookie.to_str().unwrap();
+            let (name, value) = text.split(';').next().unwrap().split_once('=').unwrap();
+            if value.is_empty() || text.contains("Max-Age=0") {
+                self.cookies.remove(name);
+            } else {
+                self.cookies.insert(name.to_owned(), value.to_owned());
+            }
+        }
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        Reply { status, headers, body: String::from_utf8_lossy(&body).into_owned() }
+    }
+
+    async fn get(&mut self, path: &str) -> Reply {
+        self.send(Request::get(path).body(Body::empty()).unwrap()).await
+    }
+
+    async fn post_from(&mut self, path: &str, form: &[(&str, &str)], origin: Option<&str>) -> Reply {
+        let body = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(form).finish();
+        let mut request =
+            Request::post(path).header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        if let Some(origin) = origin {
+            request = request.header(header::ORIGIN, origin);
+        }
+        self.send(request.body(Body::from(body)).unwrap()).await
+    }
+
+    async fn post(&mut self, path: &str, form: &[(&str, &str)]) -> Reply {
+        self.post_from(path, form, Some(ORIGIN)).await
+    }
+
+    /// Run the sign-in flow up to the callback, with the provider issuing a
+    /// token for `subject` in `groups`, plus any claim overrides.
+    async fn sign_in_with(
+        &mut self,
+        world: &World,
+        subject: &str,
+        groups: &[&str],
+        claims_override: Value,
+    ) -> Reply {
+        let start = self.get("/devices/login").await;
+        assert_eq!(start.status, StatusCode::SEE_OTHER);
+        let authorize = Url::parse(start.location()).unwrap();
+        assert!(authorize.as_str().starts_with(&format!("{}/authorize?", world.idp.issuer)));
+        let params: HashMap<_, _> = authorize.query_pairs().into_owned().collect();
+        assert_eq!(params["response_type"], "code");
+        assert_eq!(params["client_id"], CLIENT_ID);
+        assert_eq!(params["redirect_uri"], format!("{PUBLIC}/callback"));
+        assert_eq!(params["code_challenge_method"], "S256");
+        assert_eq!(params["scope"], "openid profile email groups");
+
+        let code = format!("code-{subject}-{}", params["state"].len());
+        world.idp.grants.lock().unwrap().insert(
+            code.clone(),
+            Grant {
+                nonce: params["nonce"].clone(),
+                challenge: params["code_challenge"].clone(),
+                redirect_uri: params["redirect_uri"].clone(),
+                subject: subject.into(),
+                groups: groups.iter().map(|group| group.to_string()).collect(),
+                claims_override,
+            },
+        );
+        let state = url::form_urlencoded::byte_serialize(params["state"].as_bytes()).collect::<String>();
+        self.get(&format!("/devices/callback?code={code}&state={state}")).await
+    }
+
+    async fn sign_in(&mut self, world: &World, subject: &str) -> Reply {
+        let reply = self.sign_in_with(world, subject, &["tailnet"], json!({})).await;
+        assert_eq!(reply.status, StatusCode::SEE_OTHER, "{}", reply.body);
+        assert_eq!(reply.location(), "/devices");
+        self.get("/devices").await
+    }
+}
+
+fn mutations(world: &World) -> Vec<String> {
+    world.hs.calls.lock().unwrap().clone()
+}
+
+// -------------------------------------------------------------------- tests
+
+#[tokio::test]
+async fn anonymous_visitors_are_sent_to_sign_in() {
+    let world = world().await;
+    let mut browser = Browser::new(&world);
+    let reply = browser.get("/devices").await;
+    assert_eq!(reply.status, StatusCode::SEE_OTHER);
+    assert_eq!(reply.location(), "/devices/login");
+
+    let reply = browser.post("/devices/nodes/10/delete", &[("csrf", "x")]).await;
+    assert_eq!(reply.status, StatusCode::SEE_OTHER);
+    assert_eq!(reply.location(), "/devices/login");
+    assert!(mutations(&world).is_empty());
+}
+
+#[tokio::test]
+async fn sign_in_lists_only_own_untagged_devices() {
+    let world = world().await;
+    let mut browser = Browser::new(&world);
+    let page = browser.sign_in(&world, "alice-sub").await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains("alice-laptop"));
+    assert!(page.body.contains("100.64.0.10"));
+    for hidden in ["build-server", "bob-phone", "old-desktop"] {
+        assert!(!page.body.contains(hidden), "{hidden} must not be listed");
+    }
+    assert!(page.headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap().contains("default-src 'none'"));
+    assert_eq!(page.headers[header::CACHE_CONTROL], "no-store");
+    assert!(!browser.cookies.contains_key("hss_login"), "the login cookie is single-use");
+}
+
+#[tokio::test]
+async fn session_cookie_is_scoped_and_hardened() {
+    let world = world().await;
+    let mut browser = Browser::new(&world);
+    let reply = browser.sign_in_with(&world, "alice-sub", &["tailnet"], json!({})).await;
+    let session = reply
+        .headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|value| value.to_str().unwrap())
+        .find(|value| value.starts_with("hss_session="))
+        .expect("session cookie");
+    for attribute in ["HttpOnly", "Secure", "SameSite=Lax", "Path=/devices"] {
+        assert!(session.contains(attribute), "{attribute} missing from {session}");
+    }
+    assert!(!session.contains("alice"), "the session cookie is encrypted");
+}
+
+#[tokio::test]
+async fn person_without_devices_sees_how_to_enrol() {
+    let world = world().await;
+    let mut browser = Browser::new(&world);
+    let page = browser.sign_in(&world, "carol-sub").await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains("tailscale up --login-server https://hs.example.test"));
+    assert!(!page.body.contains("alice-laptop"));
+}
+
+#[tokio::test]
+async fn rename_log_out_and_delete_own_device() {
+    let world = world().await;
+    let mut browser = Browser::new(&world);
+    let page = browser.sign_in(&world, "alice-sub").await;
+    let csrf = page.csrf();
+
+    let reply = browser.post("/devices/nodes/10/rename", &[("csrf", &csrf), ("name", "Work-Laptop")]).await;
+    assert_eq!(reply.status, StatusCode::SEE_OTHER);
+    assert_eq!(reply.location(), "/devices?done=renamed");
+    let page = browser.get("/devices?done=renamed").await;
+    assert!(page.body.contains("Device renamed."));
+    assert!(page.body.contains("work-laptop"));
+
+    let reply = browser.post("/devices/nodes/10/expire", &[("csrf", &csrf)]).await;
+    assert_eq!(reply.location(), "/devices?done=expired");
+
+    let confirm = browser.get("/devices/nodes/10/delete").await;
+    assert_eq!(confirm.status, StatusCode::OK);
+    assert!(confirm.body.contains("Delete work-laptop?"));
+    let reply = browser.post("/devices/nodes/10/delete", &[("csrf", &confirm.csrf())]).await;
+    assert_eq!(reply.location(), "/devices?done=deleted");
+
+    assert_eq!(mutations(&world), ["rename 10 work-laptop", "expire 10", "delete 10"]);
+    assert!(!browser.get("/devices").await.body.contains("work-laptop"));
+}
+
+#[tokio::test]
+async fn other_peoples_tagged_and_legacy_devices_answer_not_found() {
+    let world = world().await;
+    let mut browser = Browser::new(&world);
+    let csrf = browser.sign_in(&world, "alice-sub").await.csrf();
+    for id in ["11", "12", "13", "99"] {
+        let rename =
+            browser.post(&format!("/devices/nodes/{id}/rename"), &[("csrf", &csrf), ("name", "mine")]).await;
+        assert_eq!(rename.status, StatusCode::NOT_FOUND, "rename {id}");
+        let expire = browser.post(&format!("/devices/nodes/{id}/expire"), &[("csrf", &csrf)]).await;
+        assert_eq!(expire.status, StatusCode::NOT_FOUND, "expire {id}");
+        let confirm = browser.get(&format!("/devices/nodes/{id}/delete")).await;
+        assert_eq!(confirm.status, StatusCode::NOT_FOUND, "confirm {id}");
+        let delete = browser.post(&format!("/devices/nodes/{id}/delete"), &[("csrf", &csrf)]).await;
+        assert_eq!(delete.status, StatusCode::NOT_FOUND, "delete {id}");
+    }
+    assert!(mutations(&world).is_empty());
+}
+
+#[tokio::test]
+async fn forged_posts_are_refused() {
+    let world = world().await;
+    let mut browser = Browser::new(&world);
+    let csrf = browser.sign_in(&world, "alice-sub").await.csrf();
+
+    let wrong_token = browser.post("/devices/nodes/10/expire", &[("csrf", "not-the-token")]).await;
+    assert_eq!(wrong_token.status, StatusCode::FORBIDDEN);
+    let no_token = browser.post("/devices/nodes/10/expire", &[]).await;
+    assert_eq!(no_token.status, StatusCode::FORBIDDEN);
+    let other_site =
+        browser.post_from("/devices/nodes/10/expire", &[("csrf", &csrf)], Some("https://evil.test")).await;
+    assert_eq!(other_site.status, StatusCode::FORBIDDEN);
+    let no_origin = browser.post_from("/devices/nodes/10/expire", &[("csrf", &csrf)], None).await;
+    assert_eq!(no_origin.status, StatusCode::FORBIDDEN);
+    assert!(mutations(&world).is_empty());
+
+    // An older browser that sends only a same-site Referer is accepted.
+    let request = Request::post("/devices/nodes/10/expire")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(header::REFERER, "https://hs.example.test/devices")
+        .body(Body::from(format!("csrf={csrf}")))
+        .unwrap();
+    assert_eq!(browser.send(request).await.status, StatusCode::SEE_OTHER);
+    assert_eq!(mutations(&world), ["expire 10"]);
+}
+
+#[tokio::test]
+async fn invalid_and_taken_names_are_refused() {
+    let world = world().await;
+    let mut browser = Browser::new(&world);
+    let csrf = browser.sign_in(&world, "bob-sub").await.csrf();
+    for bad in ["", "-x", "x-", "a_b", "a.b", "a b", &"a".repeat(64)] {
+        let reply = browser.post("/devices/nodes/12/rename", &[("csrf", &csrf), ("name", bad)]).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{bad:?}");
+    }
+    let taken = browser.post("/devices/nodes/12/rename", &[("csrf", &csrf), ("name", "alice-laptop")]).await;
+    assert_eq!(taken.status, StatusCode::BAD_REQUEST);
+    assert!(taken.body.contains("Another device already has that name"));
+    assert!(mutations(&world).is_empty());
+}
+
+#[tokio::test]
+async fn sign_out_ends_the_session() {
+    let world = world().await;
+    let mut browser = Browser::new(&world);
+    let csrf = browser.sign_in(&world, "alice-sub").await.csrf();
+    let reply = browser.post("/devices/logout", &[("csrf", &csrf)]).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert!(reply.body.contains("Signed out"));
+    assert!(!browser.cookies.contains_key("hss_session"));
+    assert_eq!(browser.get("/devices").await.location(), "/devices/login");
+}
+
+#[tokio::test]
+async fn people_outside_the_allowed_groups_are_refused() {
+    let world = world().await;
+    let mut browser = Browser::new(&world);
+    let reply = browser.sign_in_with(&world, "alice-sub", &["staff"], json!({})).await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    assert!(reply.body.contains("not allowed"));
+    assert!(!browser.cookies.contains_key("hss_session"));
+}
+
+#[tokio::test]
+async fn tokens_that_fail_validation_are_refused() {
+    let world = world().await;
+    let cases = [
+        ("nonce", json!({"nonce": "replayed"})),
+        ("audience", json!({"aud": "another-client"})),
+        ("issuer", json!({"iss": "https://elsewhere.test"})),
+        ("expiry", json!({"exp": 1_000_000})),
+        ("several audiences without azp", json!({"aud": [CLIENT_ID, "another-client"]})),
+        ("unsupported subject", json!({"sub": "alice/../bob"})),
+    ];
+    for (case, claims) in cases {
+        let mut browser = Browser::new(&world);
+        let reply = browser.sign_in_with(&world, "alice-sub", &["tailnet"], claims).await;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{case}: {}", reply.body);
+        assert!(!browser.cookies.contains_key("hss_session"), "{case}");
+    }
+}
+
+#[tokio::test]
+async fn callback_without_a_matching_login_is_refused() {
+    let world = world().await;
+    let mut browser = Browser::new(&world);
+    let reply = browser.get("/devices/callback?code=x&state=y").await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+
+    browser.get("/devices/login").await;
+    let reply = browser.get("/devices/callback?code=x&state=forged").await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert!(!browser.cookies.contains_key("hss_login"), "a failed callback burns the login");
+
+    let reply = browser.get("/devices/callback?error=access_denied").await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn a_cookie_from_another_key_is_ignored() {
+    let world = world().await;
+    let mut browser = Browser::new(&world);
+    browser.cookies.insert("hss_session".into(), "forged-value".into());
+    assert_eq!(browser.get("/devices").await.location(), "/devices/login");
+}
+
+#[tokio::test]
+async fn health_and_stylesheet_need_no_session() {
+    let world = world().await;
+    let mut browser = Browser::new(&world);
+    let health = browser.get("/devices/healthz").await;
+    assert_eq!((health.status, health.body.as_str()), (StatusCode::OK, "ok"));
+    let css = browser.get("/devices/style.css").await;
+    assert_eq!(css.status, StatusCode::OK);
+    assert!(css.headers[header::CONTENT_TYPE].to_str().unwrap().starts_with("text/css"));
+    assert_eq!(browser.get("/devices/").await.location(), "/devices");
+}

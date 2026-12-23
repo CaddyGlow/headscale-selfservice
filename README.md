@@ -1,0 +1,131 @@
+# headscale-selfservice
+
+A small web panel for [Headscale](https://github.com/juanfont/headscale). People sign in with
+the same OpenID Connect account they use for `tailscale up`, see their own devices, and can:
+
+- rename a device (its MagicDNS name)
+- log a device out (expire its key, so it must sign in again)
+- delete a device, after a confirmation page
+
+That is all it does. It cannot tag or untag devices, approve routes, create pre-auth keys,
+manage users or edit the policy. Those stay with an administrator.
+
+It is one static binary (about 9 MB as a `scratch` container image), server-rendered HTML with
+no JavaScript, and it keeps no database.
+
+## How it decides what you may touch
+
+Headscale's API keys are full-admin, so the panel enforces ownership itself. On every action it
+re-reads the node from Headscale and acts only when all of these hold:
+
+1. The node's Headscale user was created by OIDC login (`provider` is `oidc`).
+2. That user's `providerId` equals the signed-in person's issuer and subject, combined with
+   Headscale's own rule (`hscontrol/types/users.go`, ported in `src/identity.rs` and tested
+   against Headscale's test vectors). Names and email addresses are never used for matching,
+   because people can often change them at the identity provider.
+3. The node has no tags. Tagged nodes belong to the tags, not to a person. Headscale's
+   get-node call still shows a tagged node's creator as its user, so this check matters.
+
+Anything else answers 404, so the panel never confirms that someone else's device exists.
+
+Users who were created with `headscale users create` (before OIDC was enabled) are not
+linked to an OIDC login, and their devices do not appear. Move such devices by signing them
+in again with OIDC.
+
+Other protections:
+
+- Sign-in is the authorization code flow with PKCE (S256), `state` and a nonce. The ID token's
+  signature is checked against the provider's JWKS, along with issuer, audience and expiry,
+  and `azp` when the token names several audiences. Only one configured algorithm is accepted.
+- Sign-in requires membership of at least one configured group (the `groups` claim).
+- Every form post needs the session's CSRF token and a same-origin `Origin` (or `Referer`)
+  header. Cookies are `HttpOnly`, `Secure`, `SameSite=Lax`, scoped to the panel's path, and
+  encrypted and authenticated (AES-GCM, through `axum-extra`'s private cookie jar).
+- Responses carry a strict Content-Security-Policy, `X-Frame-Options: DENY` and
+  `Cache-Control: no-store`.
+- Every change, and every refusal, is logged under the `audit` target with the person's
+  identifier and the node id.
+
+Sessions are stateless. Signing out deletes the cookie in that browser, but a copied cookie
+stays valid until it expires (`HSS_SESSION_TTL_MINUTES`, 8 hours by default). To end every
+session at once, replace the session key file and restart.
+
+## Requirements
+
+- Headscale 0.29 with [OIDC login](https://headscale.net/stable/ref/oidc/) enabled, so that
+  people's Headscale users carry a `providerId`.
+- An OpenID provider that puts a `groups` claim in the ID token.
+- A redirect URI for the panel, `<HSS_PUBLIC_URL>/callback`, registered on an OIDC client. That
+  can be the client Headscale uses (add the panel's URI next to Headscale's `/oidc/callback`), or
+  a separate client for the same provider. The panel must see the same issuer and subjects as
+  Headscale.
+- A Headscale API key, for example `headscale apikeys create --expiration 90d`. It is
+  full-admin: store it like a root password and rotate it.
+
+## Configuration
+
+All configuration is environment variables. Secrets are read only from files.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `HSS_PUBLIC_URL` | required | Public URL of the panel, e.g. `https://headscale.example.org/devices`. Its path is the prefix every route is served under. Must be `https` except on loopback. |
+| `HSS_OIDC_ISSUER` | required | Issuer URL, compared exactly with discovery and the `iss` claim. |
+| `HSS_OIDC_CLIENT_ID` | required | OIDC client id. |
+| `HSS_OIDC_CLIENT_SECRET_FILE` | required | File holding the client secret. Sent with HTTP Basic authentication. |
+| `HSS_OIDC_ALLOWED_GROUPS` | required | Comma-separated groups; a person must be in at least one. |
+| `HSS_OIDC_SIGNING_ALG` | `RS256` | The one ID-token algorithm accepted: `RS256`, `RS384`, `RS512`, `PS256`, `ES256` or `EdDSA`. |
+| `HSS_HEADSCALE_URL` | `http://127.0.0.1:8080` | Headscale's HTTP listener (the REST API is under `/api/v1`). |
+| `HSS_HEADSCALE_API_KEY_FILE` | required | File holding the Headscale API key. |
+| `HSS_SESSION_KEY_FILE` | required | File holding at least 64 random bytes, e.g. `head -c 64 /dev/urandom`. |
+| `HSS_SESSION_TTL_MINUTES` | `480` | Session lifetime, 5 to 1440. |
+| `HSS_LOGIN_SERVER` | origin of `HSS_PUBLIC_URL` | Shown in the `tailscale up --login-server` hint. |
+| `HSS_LISTEN` | `127.0.0.1:8090` | Listen address. Use `0.0.0.0:8090` inside a bridged container. |
+| `HSS_LOG` | `info` | Log filter, in `tracing` `EnvFilter` syntax. |
+
+The panel serves plain HTTP and expects a reverse proxy in front for TLS. It also serves
+`<prefix>/healthz` for health checks.
+
+## Running
+
+```sh
+podman run -d --name headscale-selfservice \
+  --network host \
+  -e HSS_PUBLIC_URL=https://headscale.example.org/devices \
+  -e HSS_OIDC_ISSUER=https://auth.example.org \
+  -e HSS_OIDC_CLIENT_ID=headscale \
+  -e HSS_OIDC_CLIENT_SECRET_FILE=/run/secrets/oidc_client_secret \
+  -e HSS_OIDC_ALLOWED_GROUPS=tailnet \
+  -e HSS_HEADSCALE_API_KEY_FILE=/run/secrets/headscale_api_key \
+  -e HSS_SESSION_KEY_FILE=/run/secrets/session_key \
+  -v /etc/headscale-selfservice:/run/secrets:ro \
+  ghcr.io/caddyglow/headscale-selfservice:latest
+```
+
+The image runs as UID 65532, so the secret files must be readable by that user and nobody
+else. With Caddy in front of Headscale on the same host:
+
+```caddyfile
+headscale.example.org {
+	handle /devices* {
+		reverse_proxy 127.0.0.1:8090
+	}
+	reverse_proxy 127.0.0.1:8080
+}
+```
+
+## Development
+
+```sh
+cargo test                      # unit tests and end-to-end tests
+cargo clippy --all-targets -- -D warnings
+docker build -t headscale-selfservice .
+```
+
+The end-to-end tests in `tests/flow.rs` run the real router against a fake OpenID provider,
+which issues RS256-signed tokens and checks PKCE and the client secret, and a fake Headscale
+API. They cover the ownership rule, CSRF and origin checks, token validation failures and
+the full rename, log-out and delete flow.
+
+## License
+
+MIT

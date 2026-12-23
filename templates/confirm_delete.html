@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+
+{% block title %}Delete {{ device.name }}{% endblock %}
+
+{% block content %}
+<h1>Delete {{ device.name }}?</h1>
+<p>The device leaves the tailnet at once and loses its addresses ({{ device.addresses }}).
+To bring it back, sign it in again with <code>tailscale up</code>; it may get new addresses.</p>
+<form method="post" action="{{ prefix }}/nodes/{{ device.id }}/delete" class="actions">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button type="submit" class="danger">Delete {{ device.name }}</button>
+  <a class="button" href="{{ home }}">Cancel</a>
+</form>
+{% endblock %}

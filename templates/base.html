@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>{% block title %}My devices{% endblock %}</title>
+<link rel="stylesheet" href="{{ prefix }}/style.css">
+</head>
+<body>
+<header>
+  <a class="brand" href="{{ home }}">Tailnet devices</a>
+  {% block header %}{% endblock %}
+</header>
+<main>
+{% block content %}{% endblock %}
+</main>
+</body>
+</html>

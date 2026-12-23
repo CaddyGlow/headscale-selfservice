@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+
+{% block header %}
+<form class="signout" method="post" action="{{ prefix }}/logout">
+  <span>{{ display }}</span>
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button type="submit" class="link">Sign out</button>
+</form>
+{% endblock %}
+
+{% block content %}
+{% if let Some(text) = notice %}<p class="notice" role="status">{{ text }}</p>{% endif %}
+
+<h1>My devices</h1>
+
+{% if devices.is_empty() %}
+<p>You have no devices on the tailnet yet. On the device, run:</p>
+<pre>tailscale up --login-server {{ login_server }}</pre>
+<p>and sign in with the same account. The device then appears here.</p>
+{% else %}
+<p class="hint">Devices that an administrator tagged as servers are not shown and cannot be changed here.</p>
+{% for device in devices %}
+<section class="device">
+  <div class="summary">
+    <h2>{{ device.name }}</h2>
+    <span class="state {% if device.online %}online{% else %}offline{% endif %}">{% if device.online %}online{% else %}offline{% endif %}</span>
+  </div>
+  <dl>
+    <dt>Hostname</dt><dd>{{ device.hostname }}</dd>
+    <dt>Addresses</dt><dd>{{ device.addresses }}</dd>
+    <dt>Last seen</dt><dd>{{ device.last_seen }}</dd>
+    <dt>Key expiry</dt><dd>{{ device.expiry }}</dd>
+  </dl>
+  <div class="actions">
+    <form method="post" action="{{ prefix }}/nodes/{{ device.id }}/rename" class="rename">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <label>New name <input name="name" value="{{ device.name }}" required maxlength="63" pattern="[a-z0-9]([a-z0-9\-]{0,61}[a-z0-9])?" autocomplete="off" spellcheck="false"></label>
+      <button type="submit">Rename</button>
+    </form>
+    <form method="post" action="{{ prefix }}/nodes/{{ device.id }}/expire">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <button type="submit" title="The device must sign in again before it reconnects">Log out</button>
+    </form>
+    <a class="button danger" href="{{ prefix }}/nodes/{{ device.id }}/delete">Delete</a>
+  </div>
+</section>
+{% endfor %}
+{% endif %}
+{% endblock %}
