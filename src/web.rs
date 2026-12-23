@@ -599,6 +599,15 @@ impl IntoResponse for AppError {
                     message: "Your account is not allowed to manage tailnet devices. Ask an administrator.",
                 }
             }
+            Self::Login(error @ LoginError::WeakAuthentication(_)) => {
+                warn!(target: "audit", %error, "refused sign-in: no required authentication method");
+                ErrorPage {
+                    status: StatusCode::FORBIDDEN,
+                    title: "Second factor required",
+                    message: "Managing tailnet devices needs a sign-in with a second factor. Add a passkey or \
+                              an authenticator app to your account, then sign in again.",
+                }
+            }
             Self::Login(error @ LoginError::Token(_)) => {
                 warn!(target: "audit", %error, "refused sign-in");
                 ErrorPage {

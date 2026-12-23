@@ -123,6 +123,8 @@ async fn token(
         "nonce": grant.nonce,
         "preferred_username": grant.subject.trim_end_matches("-sub"),
         "groups": grant.groups,
+        // What Rauthy sends after a sign-in with a passkey.
+        "amr": ["mfa"],
     });
     if let Value::Object(overrides) = grant.claims_override {
         for (key, value) in overrides {
@@ -307,6 +309,7 @@ async fn world_with_key(api_key: &str) -> World {
             client_id: CLIENT_ID.into(),
             client_secret: CLIENT_SECRET.into(),
             allowed_groups: vec!["tailnet".into()],
+            required_amr: vec!["mfa".into(), "otp".into()],
             signing_algorithm: Algorithm::RS256,
         },
         headscale_url: Url::parse(&hs_url).unwrap(),
@@ -607,6 +610,30 @@ async fn people_outside_the_allowed_groups_are_refused() {
     assert_eq!(reply.status, StatusCode::FORBIDDEN);
     assert!(reply.body.contains("not allowed"));
     assert!(!browser.cookies.contains_key("hss_session"));
+}
+
+#[tokio::test]
+async fn sign_ins_without_a_second_factor_are_refused() {
+    let world = world().await;
+    let cases = [
+        ("password only", json!({"amr": ["pwd"]})),
+        ("no amr", json!({"amr": null})),
+        ("empty", json!({"amr": []})),
+    ];
+    for (case, claims) in cases {
+        let mut browser = Browser::new(&world);
+        let reply = browser.sign_in_with(&world, "alice-sub", &["tailnet"], claims).await;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{case}: {}", reply.body);
+        assert!(reply.body.contains("Second factor required"), "{case}");
+        assert!(!browser.cookies.contains_key("hss_session"), "{case}");
+    }
+    // Rauthy names an authenticator app `otp`, and a single string is accepted.
+    for claims in [json!({"amr": ["otp"]}), json!({"amr": "mfa"})] {
+        let mut browser = Browser::new(&world);
+        let reply = browser.sign_in_with(&world, "alice-sub", &["tailnet"], claims.clone()).await;
+        assert_eq!(reply.status, StatusCode::SEE_OTHER, "{claims}: {}", reply.body);
+        assert!(browser.cookies.contains_key("hss_session"), "{claims}");
+    }
 }
 
 #[tokio::test]

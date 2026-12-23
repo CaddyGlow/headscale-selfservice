@@ -1,6 +1,6 @@
 [package]
 name = "headscale-selfservice"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.88"
 description = "Self-service web panel for Headscale: users sign in with OIDC and rename, log out or delete only their own devices."

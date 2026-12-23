@@ -73,6 +73,7 @@ All configuration is environment variables. Secrets are read only from files.
 | `HSS_OIDC_CLIENT_ID` | required | OIDC client id. |
 | `HSS_OIDC_CLIENT_SECRET_FILE` | required | File holding the client secret. Sent with HTTP Basic authentication. |
 | `HSS_OIDC_ALLOWED_GROUPS` | required | Comma-separated groups; a person must be in at least one. |
+| `HSS_OIDC_REQUIRED_AMR` | empty | Comma-separated authentication methods; when set, the ID token's `amr` must name at least one, or the sign-in is refused. See [Requiring a second factor](#requiring-a-second-factor). |
 | `HSS_OIDC_SIGNING_ALG` | `RS256` | The one ID-token algorithm accepted: `RS256`, `RS384`, `RS512`, `PS256`, `ES256` or `EdDSA`. |
 | `HSS_HEADSCALE_URL` | `http://127.0.0.1:8080` | Headscale's HTTP listener (the REST API is under `/api/v1`). |
 | `HSS_HEADSCALE_API_KEY_FILE` | required | File holding the Headscale API key. |
@@ -115,6 +116,28 @@ headscale.example.org {
 	reverse_proxy 127.0.0.1:8080
 }
 ```
+
+### Requiring a second factor
+
+The panel can rename, log out and delete devices, so a password alone should not be enough to
+use it. Enforce this at the provider first, then make the panel check it too:
+
+1. **At the provider.** Require multi-factor sign-in on the OIDC client the panel uses. In
+   Rauthy, set *Force MFA* on the client; a person without a passkey or an authenticator app is
+   then refused before the panel is reached, and a person with one is always asked for it. When
+   the panel shares Headscale's client, this covers `tailscale up` sign-ins as well.
+2. **In the panel.** Set `HSS_OIDC_REQUIRED_AMR` to the `amr` values your provider writes for a
+   multi-factor sign-in, so that a client whose setting is later turned off does not quietly
+   let password-only sign-ins in. Rauthy writes `mfa` for a passkey and `otp` for an
+   authenticator app, and only `pwd` without either:
+
+   ```sh
+   HSS_OIDC_REQUIRED_AMR=mfa,otp
+   ```
+
+   Values are compared exactly. Other providers use other values, or send no `amr` at all
+   unless configured to; read a token from yours before setting this, because a token without
+   `amr` never passes.
 
 ## Development
 

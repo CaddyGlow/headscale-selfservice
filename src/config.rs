@@ -33,6 +33,9 @@ pub struct OidcConfig {
     pub client_secret: String,
     /// A person must be in at least one of these groups (the `groups` claim).
     pub allowed_groups: Vec<String>,
+    /// When not empty, the `amr` claim must name at least one of these
+    /// methods, such as `mfa` for a sign-in with a second factor.
+    pub required_amr: Vec<String>,
     pub signing_algorithm: Algorithm,
 }
 
@@ -49,16 +52,13 @@ impl Config {
         let issuer = var("HSS_OIDC_ISSUER")?;
         require_secure(&parse_url("HSS_OIDC_ISSUER", &issuer)?, "HSS_OIDC_ISSUER")?;
 
-        let allowed_groups: Vec<String> = var("HSS_OIDC_ALLOWED_GROUPS")?
-            .split(',')
-            .map(str::trim)
-            .filter(|group| !group.is_empty())
-            .map(str::to_owned)
-            .collect();
+        let allowed_groups = split_list(&var("HSS_OIDC_ALLOWED_GROUPS")?);
         ensure!(
             !allowed_groups.is_empty(),
             "HSS_OIDC_ALLOWED_GROUPS must name at least one group; an empty list would admit every account"
         );
+
+        let required_amr = split_list(&var_or("HSS_OIDC_REQUIRED_AMR", ""));
 
         let signing_algorithm = parse_algorithm(&var_or("HSS_OIDC_SIGNING_ALG", "RS256"))?;
 
@@ -94,6 +94,7 @@ impl Config {
                 client_id: var("HSS_OIDC_CLIENT_ID")?,
                 client_secret: read_secret_text(&var("HSS_OIDC_CLIENT_SECRET_FILE")?)?,
                 allowed_groups,
+                required_amr,
                 signing_algorithm,
             },
             headscale_url,
@@ -195,9 +196,20 @@ fn read_secret_text(path: &str) -> Result<String> {
     Ok(text)
 }
 
+/// A comma-separated list, without blanks.
+fn split_list(value: &str) -> Vec<String> {
+    value.split(',').map(str::trim).filter(|item| !item.is_empty()).map(str::to_owned).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_drop_blanks() {
+        assert_eq!(split_list(" mfa, otp ,,"), ["mfa", "otp"]);
+        assert!(split_list("").is_empty());
+    }
 
     #[test]
     fn public_url_loses_its_trailing_slash() {

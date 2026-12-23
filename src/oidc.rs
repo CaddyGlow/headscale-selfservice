@@ -1,6 +1,7 @@
 //! OpenID Connect sign-in: authorization code flow with PKCE (S256), a nonce,
 //! and full ID-token validation (signature against the provider's JWKS,
-//! issuer, audience, expiry, nonce, authorized party).
+//! issuer, audience, expiry, nonce, authorized party), then the allowed groups
+//! and, when configured, the authentication methods (`amr`).
 
 use std::{
     sync::{Arc, RwLock},
@@ -47,6 +48,10 @@ pub enum LoginError {
     Token(String),
     /// Valid token, but the person is in none of the allowed groups.
     NotAllowed,
+    /// Valid token, but its `amr` names none of the required methods, for
+    /// example a password-only sign-in where a second factor is required.
+    /// Carries the methods the token named.
+    WeakAuthentication(Vec<String>),
 }
 
 impl std::fmt::Display for LoginError {
@@ -55,6 +60,9 @@ impl std::fmt::Display for LoginError {
             Self::Provider(reason) => write!(f, "identity provider: {reason}"),
             Self::Token(reason) => write!(f, "ID token rejected: {reason}"),
             Self::NotAllowed => write!(f, "not in an allowed group"),
+            Self::WeakAuthentication(amr) => {
+                write!(f, "authentication methods {amr:?} include none of the required ones")
+            }
         }
     }
 }
@@ -97,6 +105,8 @@ struct Claims {
     email: Option<String>,
     #[serde(default, deserialize_with = "string_or_list")]
     groups: Vec<String>,
+    #[serde(default, deserialize_with = "string_or_list")]
+    amr: Vec<String>,
 }
 
 pub struct Oidc {
@@ -133,7 +143,8 @@ impl Oidc {
         Ok((url, pending))
     }
 
-    /// Finish a sign-in: exchange the code, validate the ID token, check groups.
+    /// Finish a sign-in: exchange the code, validate the ID token, check the
+    /// groups and the authentication methods.
     pub async fn complete(
         &self,
         code: &str,
@@ -177,6 +188,9 @@ impl Oidc {
         }
         if !claims.groups.iter().any(|group| self.config.allowed_groups.contains(group)) {
             return Err(LoginError::NotAllowed);
+        }
+        if !satisfies_required_amr(&self.config.required_amr, &claims.amr) {
+            return Err(LoginError::WeakAuthentication(claims.amr));
         }
         let display =
             claims.preferred_username.or(claims.email).or(claims.name).unwrap_or_else(|| claims.sub.clone());
@@ -299,7 +313,13 @@ pub fn constant_time_eq(left: &str, right: &str) -> bool {
     left.len() == right.len() && left.iter().zip(right).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
 }
 
-/// Providers send `groups` as a list, and some send a single string.
+/// With no required methods, any sign-in passes; otherwise the token must name
+/// at least one of them. A token without `amr` names none.
+fn satisfies_required_amr(required: &[String], amr: &[String]) -> bool {
+    required.is_empty() || amr.iter().any(|method| required.contains(method))
+}
+
+/// Providers send `groups` and `amr` as lists, and some send a single string.
 fn string_or_list<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
@@ -318,6 +338,19 @@ fn string_or_list<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn required_amr_needs_one_listed_method() {
+        let strings = |values: &[&str]| values.iter().map(|value| value.to_string()).collect::<Vec<_>>();
+        let required = strings(&["mfa", "otp"]);
+        assert!(satisfies_required_amr(&[], &[]));
+        assert!(satisfies_required_amr(&[], &strings(&["pwd"])));
+        assert!(satisfies_required_amr(&required, &strings(&["mfa"])));
+        assert!(satisfies_required_amr(&required, &strings(&["pwd", "otp"])));
+        assert!(!satisfies_required_amr(&required, &strings(&["pwd"])));
+        assert!(!satisfies_required_amr(&required, &[]));
+        assert!(!satisfies_required_amr(&required, &strings(&["MFA"])), "methods compare exactly");
+    }
 
     #[test]
     fn tokens_are_long_and_distinct() {
