@@ -83,7 +83,10 @@ All configuration is environment variables. Secrets are read only from files.
 | `HSS_LOG` | `info` | Log filter, in `tracing` `EnvFilter` syntax. |
 
 The panel serves plain HTTP and expects a reverse proxy in front for TLS. It also serves
-`<prefix>/healthz` for health checks.
+`<prefix>/healthz`, which answers `ok` while the process runs, and `<prefix>/readyz`, which
+answers `ready` only while Headscale accepts the panel's API key (503 `not ready` otherwise,
+with the reason in the log). Readiness asks Headscale at most once every 10 seconds, because
+the route is public.
 
 ## Running
 

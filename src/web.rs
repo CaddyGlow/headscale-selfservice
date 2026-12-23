@@ -6,8 +6,8 @@
 //! 404, so the panel never confirms that someone else's node exists.
 
 use std::{
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::anyhow;
@@ -34,6 +34,8 @@ use crate::{
 const SESSION_COOKIE: &str = "hss_session";
 const LOGIN_COOKIE: &str = "hss_login";
 const LOGIN_TTL: Duration = Duration::from_secs(600);
+/// `/readyz` is public, so it asks Headscale at most this often.
+const READINESS_CACHE: Duration = Duration::from_secs(10);
 const STYLESHEET: &str = include_str!("../assets/style.css");
 
 #[derive(Clone)]
@@ -44,6 +46,7 @@ struct Inner {
     oidc: Oidc,
     headscale: headscale::Client,
     key: Key,
+    readiness: Mutex<Option<(Instant, bool)>>,
 }
 
 impl FromRef<AppState> for Key {
@@ -73,7 +76,7 @@ impl AppState {
             .map_err(|_| anyhow!("the session key must hold at least 64 bytes"))?;
         let oidc = Oidc::new(config.oidc.clone())?;
         let headscale = headscale::Client::new(config.headscale_url.clone(), &config.headscale_api_key)?;
-        Ok(Self(Arc::new(Inner { config, oidc, headscale, key })))
+        Ok(Self(Arc::new(Inner { config, oidc, headscale, key, readiness: Mutex::new(None) })))
     }
 
     fn config(&self) -> &Config {
@@ -186,7 +189,8 @@ pub fn router(state: AppState) -> Router {
         .route("/nodes/{id}/expire", post(expire))
         .route("/nodes/{id}/delete", get(confirm_delete).post(delete))
         .route("/style.css", get(stylesheet))
-        .route("/healthz", get(|| async { "ok" }));
+        .route("/healthz", get(|| async { "ok" }))
+        .route("/readyz", get(readiness));
     let app = if prefix.is_empty() {
         routes
     } else {
@@ -424,6 +428,32 @@ async fn delete(
     state.0.headscale.delete(id).await?;
     info!(target: "audit", identity = %session.identifier, node = id, "deleted node");
     Ok(Redirect::to(&format!("{}?done=deleted", state.config().home())).into_response())
+}
+
+/// Ready when Headscale answers an authenticated request with the panel's API
+/// key, which is the path every page takes. The body stays generic because the
+/// route is public; the log carries the reason.
+async fn readiness(State(state): State<AppState>) -> Response {
+    let cached = *state.0.readiness.lock().expect("readiness lock");
+    let ready = match cached {
+        Some((checked, ready)) if checked.elapsed() < READINESS_CACHE => ready,
+        _ => {
+            let ready = match state.0.headscale.users().await {
+                Ok(_) => true,
+                Err(error) => {
+                    warn!(%error, "not ready");
+                    false
+                }
+            };
+            *state.0.readiness.lock().expect("readiness lock") = Some((Instant::now(), ready));
+            ready
+        }
+    };
+    if ready {
+        "ready".into_response()
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "not ready").into_response()
+    }
 }
 
 async fn stylesheet() -> Response {

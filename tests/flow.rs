@@ -3,7 +3,10 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -140,6 +143,7 @@ struct Hs {
     nodes: Mutex<Vec<Value>>,
     /// Every mutation Headscale received, e.g. `rename 10 work-laptop`.
     calls: Mutex<Vec<String>>,
+    user_reads: AtomicUsize,
 }
 
 fn authorized(headers: &HeaderMap) -> bool {
@@ -152,6 +156,7 @@ fn not_found() -> Response {
 }
 
 async fn hs_users(State(hs): State<Arc<Hs>>, headers: HeaderMap) -> Response {
+    hs.user_reads.fetch_add(1, Ordering::SeqCst);
     if !authorized(&headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
@@ -257,6 +262,11 @@ fn node(id: &str, given_name: &str, owner: &Value, tags: &[&str]) -> Value {
 }
 
 async fn world() -> World {
+    world_with_key(API_KEY).await
+}
+
+/// The panel configured with `api_key`, which the fake Headscale may reject.
+async fn world_with_key(api_key: &str) -> World {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let issuer = format!("http://{}", listener.local_addr().unwrap());
     let idp = Arc::new(Idp { issuer: issuer.clone(), grants: Mutex::new(HashMap::new()) });
@@ -300,7 +310,7 @@ async fn world() -> World {
             signing_algorithm: Algorithm::RS256,
         },
         headscale_url: Url::parse(&hs_url).unwrap(),
-        headscale_api_key: API_KEY.into(),
+        headscale_api_key: api_key.into(),
         login_server: ORIGIN.into(),
         session_key: vec![7; 64],
         session_ttl: Duration::from_secs(3600),
@@ -652,4 +662,20 @@ async fn health_and_stylesheet_need_no_session() {
     assert_eq!(css.status, StatusCode::OK);
     assert!(css.headers[header::CONTENT_TYPE].to_str().unwrap().starts_with("text/css"));
     assert_eq!(browser.get("/devices/").await.location(), "/devices");
+}
+
+#[tokio::test]
+async fn readiness_needs_headscale_to_accept_the_key() {
+    let world = world().await;
+    let mut browser = Browser::new(&world);
+    let ready = browser.get("/devices/readyz").await;
+    assert_eq!((ready.status, ready.body.as_str()), (StatusCode::OK, "ready"));
+    // Public route: repeated probes within the cache window reach Headscale once.
+    browser.get("/devices/readyz").await;
+    browser.get("/devices/readyz").await;
+    assert_eq!(world.hs.user_reads.load(Ordering::SeqCst), 1);
+
+    let rejected = world_with_key("revoked-key").await;
+    let reply = Browser::new(&rejected).get("/devices/readyz").await;
+    assert_eq!((reply.status, reply.body.as_str()), (StatusCode::SERVICE_UNAVAILABLE, "not ready"));
 }
