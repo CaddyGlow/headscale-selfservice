@@ -111,3 +111,9 @@ button:hover, .button:hover { border-color: var(--accent); }
 
 .signout { display: flex; align-items: center; gap: 0.75rem; color: var(--muted); font-size: 0.9rem; }
 button.link { padding: 0; border: 0; background: none; color: var(--accent); text-decoration: underline; }
+
+.secret { white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; }
+
+.create-key { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; margin: 0.5rem 0 1.5rem; }
+.create-key p { flex-basis: 100%; margin: 0; }
+.create-key .check { display: flex; align-items: center; gap: 0.4rem; }

@@ -6,9 +6,11 @@ the same OpenID Connect account they use for `tailscale up`, see their own devic
 - rename a device (its MagicDNS name)
 - log a device out (expire its key, so it must sign in again)
 - delete a device, after a confirmation page
+- create an enrollment key (a single-use pre-auth key) for an app or a device that cannot open
+  a browser, and revoke their own unused keys
 
-That is all it does. It cannot tag or untag devices, approve routes, create pre-auth keys,
-manage users or edit the policy. Those stay with an administrator.
+That is all it does. It cannot tag or untag devices, approve routes, create tagged or reusable
+keys, manage users or edit the policy. Those stay with an administrator.
 
 It is one static binary (about 9 MB as a `scratch` container image), server-rendered HTML with
 no JavaScript, and it keeps no database.
@@ -32,6 +34,28 @@ Users who were created with `headscale users create` (before OIDC was enabled) a
 linked to an OIDC login, and their devices do not appear. Move such devices by signing them
 in again with OIDC.
 
+### Enrollment keys
+
+A key registers one device as its owner, with the owner's access in the Headscale policy, and
+no browser is involved. The panel therefore keeps keys narrow:
+
+- A person creates keys only for their own OIDC-created Headscale user, found by the same
+  provider-identifier rule. Someone who has never signed in on a device has no Headscale user
+  yet, so they enroll their first device with `tailscale up` in a browser. The panel never
+  creates users: Headscale would then refuse that person's OIDC login, because the name is
+  taken.
+- Keys are always single-use and untagged. A person chooses 1 hour or 1 day, and whether the
+  device is ephemeral. If Headscale ever returns a key with other settings, the panel expires
+  it at once and shows an error.
+- Creating a key needs a sign-in no older than `HSS_KEY_SIGN_IN_MINUTES` (15 by default).
+  Otherwise the page offers "Sign in again", which ends the session and goes back to the
+  identity provider. A copied session cookie alone cannot mint keys, because getting a fresh
+  sign-in takes the provider's session or the person's second factor.
+- The new key is shown once, on a `no-store` page, and is never logged. The list shows only a
+  person's unused, unexpired, untagged keys, by number and date, never their values. Revoking
+  is limited to those keys, including ones an administrator made for that person.
+- A person may hold at most five unused keys.
+
 Other protections:
 
 - Sign-in is the authorization code flow with PKCE (S256), `state` and a nonce. The ID token's
@@ -44,7 +68,7 @@ Other protections:
 - Responses carry a strict Content-Security-Policy, `X-Frame-Options: DENY` and
   `Cache-Control: no-store`.
 - Every change, and every refusal, is logged under the `audit` target with the person's
-  identifier and the node id.
+  identifier and the node or key id.
 
 Sessions are stateless. Signing out deletes the cookie in that browser, but a copied cookie
 stays valid until it expires (`HSS_SESSION_TTL_MINUTES`, 8 hours by default). To end every
@@ -79,6 +103,7 @@ All configuration is environment variables. Secrets are read only from files.
 | `HSS_HEADSCALE_API_KEY_FILE` | required | File holding the Headscale API key. |
 | `HSS_SESSION_KEY_FILE` | required | File holding at least 64 random bytes, e.g. `head -c 64 /dev/urandom`. |
 | `HSS_SESSION_TTL_MINUTES` | `480` | Session lifetime, 5 to 1440. |
+| `HSS_KEY_SIGN_IN_MINUTES` | `15` | How recent a sign-in must be to create an enrollment key, 1 to 120. |
 | `HSS_LOGIN_SERVER` | origin of `HSS_PUBLIC_URL` | Shown in the `tailscale up --login-server` hint. |
 | `HSS_LISTEN` | `127.0.0.1:8090` | Listen address. Use `0.0.0.0:8090` inside a bridged container. |
 | `HSS_LOG` | `info` | Log filter, in `tracing` `EnvFilter` syntax. |

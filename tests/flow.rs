@@ -143,6 +143,8 @@ async fn token(
 struct Hs {
     users: Mutex<Vec<Value>>,
     nodes: Mutex<Vec<Value>>,
+    /// Pre-auth keys with their values, as Headscale stores them.
+    keys: Mutex<Vec<Value>>,
     /// Every mutation Headscale received, e.g. `rename 10 work-laptop`.
     calls: Mutex<Vec<String>>,
     user_reads: AtomicUsize,
@@ -230,6 +232,74 @@ async fn hs_expire(State(hs): State<Arc<Hs>>, headers: HeaderMap, Path(id): Path
     Json(json!({})).into_response()
 }
 
+async fn hs_keys(State(hs): State<Arc<Hs>>, headers: HeaderMap) -> Response {
+    if !authorized(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    // Like 0.29: every user's keys. Values are listed too, as for legacy keys,
+    // so the tests prove the panel never shows them.
+    Json(json!({ "preAuthKeys": *hs.keys.lock().unwrap() })).into_response()
+}
+
+async fn hs_create_key(State(hs): State<Arc<Hs>>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !authorized(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let user_id = body["user"].as_str().unwrap_or_default().to_owned();
+    let Some(user) = hs.users.lock().unwrap().iter().find(|user| user["id"] == user_id.as_str()).cloned()
+    else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"code": 2, "message": "user not found"})))
+            .into_response();
+    };
+    let mut keys = hs.keys.lock().unwrap();
+    let id = (100 + keys.len()).to_string();
+    let key = json!({
+        "id": id,
+        "key": format!("hskey-auth-new{id}-created-secret-{id}"),
+        "user": user,
+        "reusable": body["reusable"],
+        "ephemeral": body["ephemeral"],
+        "used": false,
+        "expiration": body["expiration"],
+        "createdAt": "2026-12-24T09:00:00Z",
+        "aclTags": body["aclTags"],
+    });
+    keys.push(key.clone());
+    hs.calls.lock().unwrap().push(format!(
+        "create-key user={user_id} reusable={} ephemeral={} tags={}",
+        body["reusable"], body["ephemeral"], body["aclTags"]
+    ));
+    Json(json!({ "preAuthKey": key })).into_response()
+}
+
+async fn hs_expire_key(State(hs): State<Arc<Hs>>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !authorized(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let id = body["id"].as_str().unwrap_or_default().to_owned();
+    let mut keys = hs.keys.lock().unwrap();
+    let Some(key) = keys.iter_mut().find(|key| key["id"] == id.as_str()) else {
+        return not_found();
+    };
+    key["expiration"] = json!("2000-01-01T00:00:00Z");
+    hs.calls.lock().unwrap().push(format!("expire-key {id}"));
+    Json(json!({})).into_response()
+}
+
+fn key(id: &str, owner: &Value, value: &str) -> Value {
+    json!({
+        "id": id,
+        "key": value,
+        "user": owner,
+        "reusable": false,
+        "ephemeral": false,
+        "used": false,
+        "expiration": "2999-01-01T00:00:00Z",
+        "createdAt": format!("2026-12-24T08:{id:0>2}:00Z"),
+        "aclTags": [],
+    })
+}
+
 // ------------------------------------------------------------------ harness
 
 struct World {
@@ -264,11 +334,15 @@ fn node(id: &str, given_name: &str, owner: &Value, tags: &[&str]) -> Value {
 }
 
 async fn world() -> World {
-    world_with_key(API_KEY).await
+    world_configured(API_KEY, Duration::from_secs(900)).await
 }
 
 /// The panel configured with `api_key`, which the fake Headscale may reject.
 async fn world_with_key(api_key: &str) -> World {
+    world_configured(api_key, Duration::from_secs(900)).await
+}
+
+async fn world_configured(api_key: &str, key_sign_in_max_age: Duration) -> World {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let issuer = format!("http://{}", listener.local_addr().unwrap());
     let idp = Arc::new(Idp { issuer: issuer.clone(), grants: Mutex::new(HashMap::new()) });
@@ -291,6 +365,16 @@ async fn world_with_key(api_key: &str) -> World {
         node("12", "bob-phone", &bob, &[]),
         node("13", "old-desktop", &legacy, &[]),
     ];
+    *hs.keys.lock().unwrap() = vec![
+        key("1", &alice, "hskey-auth-alice1-listed-secret"),
+        key("2", &bob, "bobs-plain-legacy-secret"),
+        key("3", &legacy, "legacy-users-secret"),
+        // Used and expired keys are not offered for revocation.
+        json!({"id": "4", "key": "used-secret", "user": alice, "used": true, "expiration": "2999-01-01T00:00:00Z", "aclTags": []}),
+        json!({"id": "5", "key": "expired-secret", "user": alice, "used": false, "expiration": "2001-01-01T00:00:00Z", "aclTags": []}),
+        // A tagged key made by an administrator for this user.
+        json!({"id": "6", "key": "tagged-secret", "user": alice, "used": false, "expiration": "2999-01-01T00:00:00Z", "aclTags": ["tag:server"]}),
+    ];
     *hs.users.lock().unwrap() = vec![alice, bob, legacy];
     let hs_app = Router::new()
         .route("/api/v1/user", get(hs_users))
@@ -298,6 +382,8 @@ async fn world_with_key(api_key: &str) -> World {
         .route("/api/v1/node/{id}", get(hs_node).delete(hs_delete))
         .route("/api/v1/node/{id}/rename/{name}", post(hs_rename))
         .route("/api/v1/node/{id}/expire", post(hs_expire))
+        .route("/api/v1/preauthkey", get(hs_keys).post(hs_create_key))
+        .route("/api/v1/preauthkey/expire", post(hs_expire_key))
         .with_state(hs.clone());
     let hs_url = serve(hs_app).await;
 
@@ -317,6 +403,7 @@ async fn world_with_key(api_key: &str) -> World {
         login_server: ORIGIN.into(),
         session_key: vec![7; 64],
         session_ttl: Duration::from_secs(3600),
+        key_sign_in_max_age,
     };
     World { app: router(AppState::new(config).unwrap()), idp, hs }
 }
@@ -705,4 +792,143 @@ async fn readiness_needs_headscale_to_accept_the_key() {
     let rejected = world_with_key("revoked-key").await;
     let reply = Browser::new(&rejected).get("/devices/readyz").await;
     assert_eq!((reply.status, reply.body.as_str()), (StatusCode::SERVICE_UNAVAILABLE, "not ready"));
+}
+
+// --------------------------------------------------------- enrollment keys
+
+const SECRETS: [&str; 6] = [
+    "hskey-auth-alice1-listed-secret",
+    "bobs-plain-legacy-secret",
+    "legacy-users-secret",
+    "used-secret",
+    "expired-secret",
+    "tagged-secret",
+];
+
+#[tokio::test]
+async fn keys_list_only_own_open_untagged_keys_without_values() {
+    let world = world().await;
+    let mut browser = Browser::new(&world);
+    let page = browser.sign_in(&world, "alice-sub").await;
+    assert!(page.body.contains("Key 1"));
+    for other in ["Key 2", "Key 3", "Key 4", "Key 5", "Key 6"] {
+        assert!(!page.body.contains(other), "{other} must not be listed");
+    }
+    for secret in SECRETS {
+        assert!(!page.body.contains(secret), "a key value leaked into the page");
+    }
+    assert!(page.body.contains("Create key"));
+}
+
+#[tokio::test]
+async fn a_new_key_is_single_use_untagged_and_shown_once() {
+    let world = world().await;
+    let mut browser = Browser::new(&world);
+    let csrf = browser.sign_in(&world, "alice-sub").await.csrf();
+
+    let reply = browser.post("/devices/keys", &[("csrf", &csrf), ("lifetime", "1h")]).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(mutations(&world), ["create-key user=1 reusable=false ephemeral=false tags=[]"]);
+    assert!(reply.body.contains("hskey-auth-new106-created-secret-106"));
+    assert!(reply.body.contains(
+        "tailscale up --login-server https://hs.example.test --auth-key hskey-auth-new106-created-secret-106"
+    ));
+    assert!(reply.body.contains("only time the key is shown"));
+    assert_eq!(reply.headers[header::CACHE_CONTROL], "no-store");
+
+    // The list shows the new key by number, never its value again.
+    let page = browser.get("/devices").await;
+    assert!(page.body.contains("Key 106"));
+    assert!(!page.body.contains("created-secret"));
+
+    let reply =
+        browser.post("/devices/keys", &[("csrf", &csrf), ("lifetime", "24h"), ("ephemeral", "on")]).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(mutations(&world)[1], "create-key user=1 reusable=false ephemeral=true tags=[]");
+}
+
+#[tokio::test]
+async fn key_requests_outside_the_rules_are_refused() {
+    let world = world().await;
+    let mut browser = Browser::new(&world);
+    let csrf = browser.sign_in(&world, "alice-sub").await.csrf();
+
+    for lifetime in ["", "720h", "never"] {
+        let reply = browser.post("/devices/keys", &[("csrf", &csrf), ("lifetime", lifetime)]).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{lifetime}");
+    }
+    let reply = browser.post("/devices/keys", &[("csrf", "forged"), ("lifetime", "1h")]).await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    let reply = browser
+        .post_from("/devices/keys", &[("csrf", &csrf), ("lifetime", "1h")], Some("https://evil.test"))
+        .await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    assert!(mutations(&world).is_empty());
+}
+
+#[tokio::test]
+async fn keys_need_an_account_from_a_first_browser_sign_in() {
+    let world = world().await;
+    let mut browser = Browser::new(&world);
+    let page = browser.sign_in(&world, "carol-sub").await;
+    assert!(page.body.contains("created the first time you sign in on a device"));
+    assert!(!page.body.contains("Create key"));
+    let reply = browser.post("/devices/keys", &[("csrf", &page.csrf()), ("lifetime", "1h")]).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert!(mutations(&world).is_empty());
+}
+
+#[tokio::test]
+async fn keys_need_a_recent_sign_in() {
+    let world = world_configured(API_KEY, Duration::ZERO).await;
+    let mut browser = Browser::new(&world);
+    // A sign-in that is already older than the allowed age.
+    let page = browser.sign_in(&world, "alice-sub").await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let page_after = browser.get("/devices").await;
+    assert!(page_after.body.contains("Sign in again"), "{}", page.body);
+    assert!(!page_after.body.contains("Create key"));
+
+    let csrf = page_after.csrf();
+    let reply = browser.post("/devices/keys", &[("csrf", &csrf), ("lifetime", "1h")]).await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    assert!(mutations(&world).is_empty());
+
+    let reply = browser.post("/devices/reauth", &[("csrf", &csrf)]).await;
+    assert_eq!(reply.status, StatusCode::SEE_OTHER);
+    assert_eq!(reply.location(), "/devices/login");
+    assert!(!browser.cookies.contains_key("hss_session"), "the old session ends");
+}
+
+#[tokio::test]
+async fn revoking_is_limited_to_own_open_keys() {
+    let world = world().await;
+    let mut browser = Browser::new(&world);
+    let csrf = browser.sign_in(&world, "alice-sub").await.csrf();
+
+    for other in ["2", "3", "4", "5", "6", "999"] {
+        let reply = browser.post(&format!("/devices/keys/{other}/expire"), &[("csrf", &csrf)]).await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "key {other}");
+    }
+    assert!(mutations(&world).is_empty());
+
+    let reply = browser.post("/devices/keys/1/expire", &[("csrf", &csrf)]).await;
+    assert_eq!(reply.location(), "/devices?done=key-revoked");
+    assert_eq!(mutations(&world), ["expire-key 1"]);
+    let page = browser.get("/devices?done=key-revoked").await;
+    assert!(page.body.contains("Key revoked."));
+    assert!(!page.body.contains("Key 1<"));
+}
+
+#[tokio::test]
+async fn open_keys_are_capped() {
+    let world = world().await;
+    let alice = world.hs.users.lock().unwrap()[0].clone();
+    world.hs.keys.lock().unwrap().extend((7..11).map(|id| key(&id.to_string(), &alice, "x")));
+    let mut browser = Browser::new(&world);
+    let page = browser.sign_in(&world, "alice-sub").await;
+    assert!(page.body.contains("most unused keys allowed"));
+    let reply = browser.post("/devices/keys", &[("csrf", &page.csrf()), ("lifetime", "1h")]).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert!(mutations(&world).is_empty());
 }

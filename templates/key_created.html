@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+
+{% block title %}Your new key{% endblock %}
+
+{% block content %}
+<h1>Your new key</h1>
+<p><strong>This is the only time the key is shown.</strong> Anyone who has it
+can add a device as you, with your access, until it is used or expires at
+{{ expires }}. If it leaks, revoke it on the devices page.</p>
+
+<pre class="secret">{{ key }}</pre>
+
+<h2>On a computer or server</h2>
+<pre class="secret">tailscale up --login-server {{ login_server }} --auth-key {{ key }}</pre>
+
+<h2>In an app</h2>
+<p>Set the server, control server or login server to
+<code>{{ login_server }}</code> and paste the key.</p>
+
+{% if ephemeral %}
+<p class="hint">Ephemeral: the device is removed from the tailnet soon after it goes offline.</p>
+{% endif %}
+
+<p><a href="{{ home }}">Back to my devices</a></p>
+{% endblock %}

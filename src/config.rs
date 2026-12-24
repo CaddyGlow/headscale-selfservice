@@ -23,6 +23,8 @@ pub struct Config {
     /// At least 64 bytes; encrypts and authenticates the session cookies.
     pub session_key: Vec<u8>,
     pub session_ttl: Duration,
+    /// Creating an enrollment key needs a sign-in at most this old.
+    pub key_sign_in_max_age: Duration,
 }
 
 #[derive(Clone)]
@@ -86,6 +88,11 @@ impl Config {
             .context("HSS_SESSION_TTL_MINUTES must be a whole number of minutes")?;
         ensure!((5..=1440).contains(&ttl_minutes), "HSS_SESSION_TTL_MINUTES must be between 5 and 1440");
 
+        let key_minutes: u64 = var_or("HSS_KEY_SIGN_IN_MINUTES", "15")
+            .parse()
+            .context("HSS_KEY_SIGN_IN_MINUTES must be a whole number of minutes")?;
+        ensure!((1..=120).contains(&key_minutes), "HSS_KEY_SIGN_IN_MINUTES must be between 1 and 120");
+
         Ok(Self {
             listen,
             public_url,
@@ -102,6 +109,7 @@ impl Config {
             login_server,
             session_key,
             session_ttl: Duration::from_secs(ttl_minutes * 60),
+            key_sign_in_max_age: Duration::from_secs(key_minutes * 60),
         })
     }
 

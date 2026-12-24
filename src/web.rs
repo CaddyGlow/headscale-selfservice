@@ -4,6 +4,11 @@
 //! user has `provider == "oidc"` and a `providerId` equal to the person's own
 //! provider identifier, and the node carries no tags. Everything else answers
 //! 404, so the panel never confirms that someone else's node exists.
+//!
+//! Enrollment keys follow the same rule: a person creates single-use,
+//! untagged keys for their own Headscale user only, and revokes only those.
+//! Creating one needs a recent sign-in, because a key carries its owner's
+//! network access to whoever holds it.
 
 use std::{
     sync::{Arc, Mutex},
@@ -26,7 +31,7 @@ use tracing::{info, warn};
 
 use crate::{
     config::Config,
-    headscale::{self, Node, User},
+    headscale::{self, Node, PreAuthKey, User},
     identity::{acceptable_subject, provider_identifier},
     oidc::{LoginError, Oidc, PendingLogin, constant_time_eq, random_token},
 };
@@ -37,6 +42,8 @@ const LOGIN_TTL: Duration = Duration::from_secs(600);
 /// `/readyz` is public, so it asks Headscale at most this often.
 const READINESS_CACHE: Duration = Duration::from_secs(10);
 const STYLESHEET: &str = include_str!("../assets/style.css");
+/// Unused keys a person may hold at once.
+const MAX_OPEN_KEYS: usize = 5;
 
 #[derive(Clone)]
 pub struct AppState(Arc<Inner>);
@@ -62,6 +69,16 @@ struct Session {
     display: String,
     csrf: String,
     expires: u64,
+    /// When the identity provider signed the person in. Sessions from before
+    /// this field existed read as 0, which is never recent.
+    #[serde(default)]
+    signed_in: u64,
+}
+
+impl Session {
+    fn recent(&self, max_age: Duration) -> bool {
+        now().saturating_sub(self.signed_in) <= max_age.as_secs()
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -145,6 +162,21 @@ impl AppState {
         Ok(session)
     }
 
+    /// The person's unused, unexpired, untagged keys, oldest first.
+    async fn open_keys(&self, owner: &User) -> Result<Vec<PreAuthKey>, AppError> {
+        let now = time::OffsetDateTime::now_utc();
+        let mut keys: Vec<PreAuthKey> = self
+            .0
+            .headscale
+            .pre_auth_keys()
+            .await?
+            .into_iter()
+            .filter(|key| key_owned_by(owner, key) && !key.used && !expired(key, now))
+            .collect();
+        keys.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        Ok(keys)
+    }
+
     fn same_origin(&self, headers: &HeaderMap) -> bool {
         let origin = self.config().origin();
         let header_text = |name| headers.get(name).and_then(|value: &HeaderValue| value.to_str().ok());
@@ -158,6 +190,30 @@ impl AppState {
 
 fn owns(owner: &User, node: &Node) -> bool {
     node.tags.is_empty() && node.user.as_ref().is_some_and(|user| user.id == owner.id)
+}
+
+fn key_owned_by(owner: &User, key: &PreAuthKey) -> bool {
+    key.acl_tags.is_empty() && key.user.as_ref().is_some_and(|user| user.id == owner.id)
+}
+
+/// A key without a readable expiration counts as expired, so it is neither
+/// listed nor counted against the limit.
+fn expired(key: &PreAuthKey, now: time::OffsetDateTime) -> bool {
+    key.expiration
+        .as_deref()
+        .and_then(|text| {
+            time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339).ok()
+        })
+        .is_none_or(|expiration| expiration <= now)
+}
+
+/// Lifetimes a person may choose for a new key.
+fn key_lifetime(choice: &str) -> Option<Duration> {
+    match choice {
+        "1h" => Some(Duration::from_secs(3600)),
+        "24h" => Some(Duration::from_secs(86400)),
+        _ => None,
+    }
 }
 
 fn now() -> u64 {
@@ -188,6 +244,9 @@ pub fn router(state: AppState) -> Router {
         .route("/nodes/{id}/rename", post(rename))
         .route("/nodes/{id}/expire", post(expire))
         .route("/nodes/{id}/delete", get(confirm_delete).post(delete))
+        .route("/keys", post(create_key))
+        .route("/keys/{id}/expire", post(expire_key))
+        .route("/reauth", post(reauth))
         .route("/style.css", get(stylesheet))
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(readiness));
@@ -217,19 +276,24 @@ async fn index(
     let Some(session) = read_session(&jar) else {
         return Ok(Redirect::to(&state.url("/login")).into_response());
     };
-    let devices = match state.owner(&session).await? {
-        Some(owner) => state
-            .0
-            .headscale
-            .nodes()
-            .await?
-            .into_iter()
-            .filter(|node| owns(&owner, node))
-            .map(DeviceView::from)
-            .collect(),
-        None => Vec::new(),
+    let owner = state.owner(&session).await?;
+    let (devices, keys) = match &owner {
+        Some(owner) => (
+            state
+                .0
+                .headscale
+                .nodes()
+                .await?
+                .into_iter()
+                .filter(|node| owns(owner, node))
+                .map(DeviceView::from)
+                .collect(),
+            state.open_keys(owner).await?.into_iter().map(KeyView::from).collect(),
+        ),
+        None => (Vec::new(), Vec::new()),
     };
     let home = state.config().home();
+    let max_age = state.config().key_sign_in_max_age;
     render(&DevicesPage {
         prefix: state.config().prefix(),
         home: &home,
@@ -238,6 +302,11 @@ async fn index(
         notice: query.done.as_deref().and_then(notice),
         devices,
         login_server: &state.config().login_server,
+        has_account: owner.is_some(),
+        key_limit_reached: keys.len() >= MAX_OPEN_KEYS,
+        keys,
+        recent_sign_in: session.recent(max_age),
+        sign_in_minutes: max_age.as_secs() / 60,
     })
 }
 
@@ -313,6 +382,7 @@ async fn finish_login(
         display: identity.display,
         csrf: random_token(),
         expires: now() + state.config().session_ttl.as_secs(),
+        signed_in: now(),
     })
 }
 
@@ -320,6 +390,16 @@ async fn finish_login(
 struct CsrfForm {
     #[serde(default)]
     csrf: String,
+}
+
+#[derive(Deserialize)]
+struct KeyForm {
+    #[serde(default)]
+    csrf: String,
+    #[serde(default)]
+    lifetime: String,
+    /// A checkbox: present only when ticked.
+    ephemeral: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -430,6 +510,87 @@ async fn delete(
     Ok(Redirect::to(&format!("{}?done=deleted", state.config().home())).into_response())
 }
 
+/// End the session and start a fresh sign-in, for actions that need one.
+async fn reauth(
+    State(state): State<AppState>,
+    jar: PrivateCookieJar,
+    headers: HeaderMap,
+    Form(form): Form<CsrfForm>,
+) -> Result<Response, AppError> {
+    let session = state.authorize_post(&jar, &headers, &form.csrf)?;
+    info!(target: "audit", identity = %session.identifier, "signing in again");
+    let jar = jar.remove(state.removal(SESSION_COOKIE));
+    Ok((jar, Redirect::to(&state.url("/login"))).into_response())
+}
+
+async fn create_key(
+    State(state): State<AppState>,
+    jar: PrivateCookieJar,
+    headers: HeaderMap,
+    Form(form): Form<KeyForm>,
+) -> Result<Response, AppError> {
+    let session = state.authorize_post(&jar, &headers, &form.csrf)?;
+    if !session.recent(state.config().key_sign_in_max_age) {
+        warn!(target: "audit", identity = %session.identifier, "refused key: sign-in not recent");
+        return Err(AppError::Forbidden(
+            "Creating a key needs a recent sign-in. Go back, choose Sign in again, then create the key.",
+        ));
+    }
+    let lifetime = key_lifetime(&form.lifetime).ok_or(AppError::BadRequest("Choose 1 hour or 1 day."))?;
+    let ephemeral = form.ephemeral.is_some();
+    let owner = state.owner(&session).await?.ok_or(AppError::BadRequest(
+        "Your tailnet account is created when you first sign in on a device with tailscale up. \
+         Enroll one device that way, then create keys here.",
+    ))?;
+    if state.open_keys(&owner).await?.len() >= MAX_OPEN_KEYS {
+        return Err(AppError::BadRequest(
+            "You already have 5 unused keys. Revoke one before creating another.",
+        ));
+    }
+    let expiration = (time::OffsetDateTime::now_utc() + lifetime)
+        .format(&time::format_description::well_known::Rfc3339)
+        .map_err(|error| AppError::Internal(error.to_string()))?;
+    let created = state.0.headscale.create_pre_auth_key(&owner.id, ephemeral, &expiration).await?;
+    let details = &created.details;
+    // Trust nothing: a key that is not exactly what was asked for is expired at once.
+    if !key_owned_by(&owner, details) || details.reusable || details.ephemeral != ephemeral {
+        let _ = state.0.headscale.expire_pre_auth_key(&details.id).await;
+        return Err(AppError::Internal(format!(
+            "Headscale returned key {} with unexpected settings",
+            details.id
+        )));
+    }
+    info!(target: "audit", identity = %session.identifier, key = %details.id, ephemeral, expires = %expiration, "created key");
+    let home = state.config().home();
+    render(&KeyCreatedPage {
+        prefix: state.config().prefix(),
+        home: &home,
+        key: created.secret.expose(),
+        expires: &short_time(details.expiration.as_deref().unwrap_or(&expiration)),
+        ephemeral,
+        login_server: &state.config().login_server,
+    })
+}
+
+async fn expire_key(
+    State(state): State<AppState>,
+    jar: PrivateCookieJar,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+    Form(form): Form<CsrfForm>,
+) -> Result<Response, AppError> {
+    let session = state.authorize_post(&jar, &headers, &form.csrf)?;
+    let owner = state.owner(&session).await?.ok_or(AppError::NotFound)?;
+    let id = id.to_string();
+    if !state.open_keys(&owner).await?.iter().any(|key| key.id == id) {
+        warn!(target: "audit", identity = %session.identifier, key = %id, "refused: not the caller's open key");
+        return Err(AppError::NotFound);
+    }
+    state.0.headscale.expire_pre_auth_key(&id).await?;
+    info!(target: "audit", identity = %session.identifier, key = %id, "revoked key");
+    Ok(Redirect::to(&format!("{}?done=key-revoked", state.config().home())).into_response())
+}
+
 /// Ready when Headscale answers an authenticated request with the panel's API
 /// key, which is the path every page takes. The body stays generic because the
 /// route is public; the log carries the reason.
@@ -466,6 +627,7 @@ fn notice(code: &str) -> Option<&'static str> {
         "renamed" => Some("Device renamed."),
         "expired" => Some("Device logged out. It has to sign in again before it reconnects."),
         "deleted" => Some("Device deleted."),
+        "key-revoked" => Some("Key revoked. It can no longer add a device."),
         _ => None,
     }
 }
@@ -500,6 +662,24 @@ impl From<Node> for DeviceView {
     }
 }
 
+struct KeyView {
+    id: String,
+    created: String,
+    expires: String,
+    ephemeral: bool,
+}
+
+impl From<PreAuthKey> for KeyView {
+    fn from(key: PreAuthKey) -> Self {
+        Self {
+            created: key.created_at.as_deref().map_or_else(|| "unknown".to_owned(), short_time),
+            expires: key.expiration.as_deref().map_or_else(|| "unknown".to_owned(), short_time),
+            ephemeral: key.ephemeral,
+            id: key.id,
+        }
+    }
+}
+
 /// `2026-12-23T10:15:30.123Z` becomes `2026-12-23 10:15 UTC`.
 fn short_time(text: &str) -> String {
     if text.len() >= 16 && text.as_bytes()[10] == b'T' {
@@ -518,6 +698,22 @@ struct DevicesPage<'a> {
     csrf: &'a str,
     notice: Option<&'static str>,
     devices: Vec<DeviceView>,
+    login_server: &'a str,
+    has_account: bool,
+    keys: Vec<KeyView>,
+    key_limit_reached: bool,
+    recent_sign_in: bool,
+    sign_in_minutes: u64,
+}
+
+#[derive(Template)]
+#[template(path = "key_created.html")]
+struct KeyCreatedPage<'a> {
+    prefix: &'a str,
+    home: &'a str,
+    key: &'a str,
+    expires: &'a str,
+    ephemeral: bool,
     login_server: &'a str,
 }
 
@@ -702,6 +898,34 @@ mod tests {
         for bad in ["", "-a", "a-", "Laptop", "a_b", "a.b", "a b", &"a".repeat(64)] {
             assert!(!valid_name(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn only_two_key_lifetimes() {
+        assert_eq!(key_lifetime("1h"), Some(Duration::from_secs(3600)));
+        assert_eq!(key_lifetime("24h"), Some(Duration::from_secs(86400)));
+        for bad in ["", "1", "48h", "720h", "never"] {
+            assert_eq!(key_lifetime(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn unreadable_expirations_count_as_expired() {
+        let now = time::OffsetDateTime::now_utc();
+        let key = |expiration: Option<&str>| PreAuthKey {
+            id: "1".into(),
+            user: None,
+            reusable: false,
+            ephemeral: false,
+            used: false,
+            expiration: expiration.map(str::to_owned),
+            created_at: None,
+            acl_tags: vec![],
+        };
+        assert!(expired(&key(None), now));
+        assert!(expired(&key(Some("soon")), now));
+        assert!(expired(&key(Some("2000-01-01T00:00:00Z")), now));
+        assert!(!expired(&key(Some("2999-01-01T00:00:00.123456789Z")), now));
     }
 
     #[test]
