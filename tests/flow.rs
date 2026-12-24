@@ -342,7 +342,7 @@ async fn world_with_key(api_key: &str) -> World {
     world_configured(api_key, Duration::from_secs(900)).await
 }
 
-async fn world_configured(api_key: &str, key_sign_in_max_age: Duration) -> World {
+async fn world_configured(api_key: &str, recent_sign_in: Duration) -> World {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let issuer = format!("http://{}", listener.local_addr().unwrap());
     let idp = Arc::new(Idp { issuer: issuer.clone(), grants: Mutex::new(HashMap::new()) });
@@ -395,6 +395,7 @@ async fn world_configured(api_key: &str, key_sign_in_max_age: Duration) -> World
             client_id: CLIENT_ID.into(),
             client_secret: CLIENT_SECRET.into(),
             allowed_groups: vec!["tailnet".into()],
+            admin_groups: vec!["tailnet-admin".into()],
             required_amr: vec!["mfa".into(), "otp".into()],
             signing_algorithm: Algorithm::RS256,
         },
@@ -403,7 +404,7 @@ async fn world_configured(api_key: &str, key_sign_in_max_age: Duration) -> World
         login_server: ORIGIN.into(),
         session_key: vec![7; 64],
         session_ttl: Duration::from_secs(3600),
-        key_sign_in_max_age,
+        recent_sign_in,
     };
     World { app: router(AppState::new(config).unwrap()), idp, hs }
 }
@@ -515,6 +516,14 @@ impl Browser {
         );
         let state = url::form_urlencoded::byte_serialize(params["state"].as_bytes()).collect::<String>();
         self.get(&format!("/devices/callback?code={code}&state={state}")).await
+    }
+
+    /// Sign in as a member of the administrator group and open its page.
+    async fn sign_in_admin(&mut self, world: &World, subject: &str) -> Reply {
+        let reply = self.sign_in_with(world, subject, &["tailnet", "tailnet-admin"], json!({})).await;
+        assert_eq!(reply.status, StatusCode::SEE_OTHER, "{}", reply.body);
+        assert_eq!(reply.location(), "/devices");
+        self.get("/devices/admin").await
     }
 
     async fn sign_in(&mut self, world: &World, subject: &str) -> Reply {
@@ -931,4 +940,138 @@ async fn open_keys_are_capped() {
     let reply = browser.post("/devices/keys", &[("csrf", &page.csrf()), ("lifetime", "1h")]).await;
     assert_eq!(reply.status, StatusCode::BAD_REQUEST);
     assert!(mutations(&world).is_empty());
+}
+
+// ----------------------------------------------------------- administrators
+
+#[tokio::test]
+async fn administrators_see_every_user_device_and_open_key() {
+    let world = world().await;
+    let mut browser = Browser::new(&world);
+    let page = browser.sign_in_admin(&world, "bob-sub").await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(browser.get("/devices").await.body.contains(r#"href="/devices/admin""#));
+    for shown in ["alice-laptop", "build-server", "bob-phone", "old-desktop", "tag:server", "sign-in", "CLI"]
+    {
+        assert!(page.body.contains(shown), "{shown} must be listed");
+    }
+    for open in ["1", "2", "3", "6"] {
+        assert!(page.body.contains(&format!("/devices/admin/keys/{open}/expire")), "key {open}");
+    }
+    for closed in ["4", "5"] {
+        assert!(!page.body.contains(&format!("/devices/admin/keys/{closed}/expire")), "key {closed}");
+    }
+    for value in ["secret", "hskey-auth"] {
+        assert!(!page.body.contains(value), "key values must never be shown");
+    }
+    assert!(mutations(&world).is_empty());
+}
+
+#[tokio::test]
+async fn administrator_pages_refuse_everyone_else() {
+    let world = world().await;
+    let mut browser = Browser::new(&world);
+    assert_eq!(browser.get("/devices/admin").await.location(), "/devices/login");
+
+    let page = browser.sign_in(&world, "alice-sub").await;
+    assert!(!page.body.contains("/devices/admin"));
+    let csrf = page.csrf();
+    for path in ["/devices/admin", "/devices/admin/nodes/12", "/devices/admin/nodes/12/delete"] {
+        assert_eq!(browser.get(path).await.status, StatusCode::FORBIDDEN, "{path}");
+    }
+    for path in [
+        "/devices/admin/nodes/12/rename",
+        "/devices/admin/nodes/12/expire",
+        "/devices/admin/nodes/12/delete",
+        "/devices/admin/keys/2/expire",
+    ] {
+        let reply = browser.post(path, &[("csrf", &csrf), ("name", "taken-over")]).await;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{path}");
+    }
+    assert!(mutations(&world).is_empty());
+}
+
+#[tokio::test]
+async fn administrators_change_any_device_and_revoke_any_open_key() {
+    let world = world().await;
+    let mut browser = Browser::new(&world);
+    let csrf = browser.sign_in_admin(&world, "alice-sub").await.csrf();
+
+    let forged = browser.post("/devices/admin/nodes/12/expire", &[("csrf", "not-the-token")]).await;
+    assert_eq!(forged.status, StatusCode::FORBIDDEN);
+    let other_site = browser
+        .post_from("/devices/admin/nodes/12/expire", &[("csrf", &csrf)], Some("https://evil.test"))
+        .await;
+    assert_eq!(other_site.status, StatusCode::FORBIDDEN);
+    assert!(mutations(&world).is_empty());
+
+    let detail = browser.get("/devices/admin/nodes/12").await;
+    assert_eq!(detail.status, StatusCode::OK);
+    assert!(detail.body.contains("bob-phone") && detail.body.contains("<dd>bob</dd>"));
+    let reply =
+        browser.post("/devices/admin/nodes/12/rename", &[("csrf", &csrf), ("name", "Bobs-Phone")]).await;
+    assert_eq!(reply.location(), "/devices/admin?done=renamed");
+    assert!(browser.get("/devices/admin?done=renamed").await.body.contains("Device renamed."));
+
+    let reply = browser.post("/devices/admin/nodes/11/expire", &[("csrf", &csrf)]).await;
+    assert_eq!(reply.location(), "/devices/admin?done=expired");
+
+    let tagged = browser.get("/devices/admin/nodes/11/delete").await;
+    assert!(tagged.body.contains("tagged tag:server"));
+    assert!(tagged.body.contains(r#"action="/devices/admin/nodes/11/delete""#));
+    let legacy = browser.get("/devices/admin/nodes/13/delete").await;
+    assert!(!legacy.body.contains("tagged"));
+    let reply = browser.post("/devices/admin/nodes/13/delete", &[("csrf", &legacy.csrf())]).await;
+    assert_eq!(reply.location(), "/devices/admin?done=deleted");
+
+    assert_eq!(browser.get("/devices/admin/nodes/99").await.status, StatusCode::NOT_FOUND);
+    let missing = browser.post("/devices/admin/nodes/99/expire", &[("csrf", &csrf)]).await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+
+    for closed in ["4", "5", "999"] {
+        let reply = browser.post(&format!("/devices/admin/keys/{closed}/expire"), &[("csrf", &csrf)]).await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "key {closed}");
+    }
+    let reply = browser.post("/devices/admin/keys/2/expire", &[("csrf", &csrf)]).await;
+    assert_eq!(reply.location(), "/devices/admin?done=key-revoked");
+    let reply = browser.post("/devices/admin/keys/6/expire", &[("csrf", &csrf)]).await;
+    assert_eq!(reply.location(), "/devices/admin?done=key-revoked");
+
+    assert_eq!(
+        mutations(&world),
+        ["rename 12 bobs-phone", "expire 11", "delete 13", "expire-key 2", "expire-key 6"]
+    );
+}
+
+#[tokio::test]
+async fn administrator_changes_need_a_recent_sign_in() {
+    let world = world_configured(API_KEY, Duration::ZERO).await;
+    let mut browser = Browser::new(&world);
+    browser.sign_in_admin(&world, "alice-sub").await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+
+    let page = browser.get("/devices/admin").await;
+    assert_eq!(page.status, StatusCode::OK, "reading needs no recent sign-in");
+    assert!(page.body.contains("Sign in again"));
+    assert!(!page.body.contains("/devices/admin/keys/1/expire"));
+    let detail = browser.get("/devices/admin/nodes/12").await;
+    assert!(detail.body.contains("Sign in again"));
+    assert!(!detail.body.contains("/devices/admin/nodes/12/rename"));
+
+    let csrf = page.csrf();
+    let rename = browser.post("/devices/admin/nodes/12/rename", &[("csrf", &csrf), ("name", "x")]).await;
+    assert_eq!(rename.status, StatusCode::FORBIDDEN);
+    let revoke = browser.post("/devices/admin/keys/2/expire", &[("csrf", &csrf)]).await;
+    assert_eq!(revoke.status, StatusCode::FORBIDDEN);
+    assert!(mutations(&world).is_empty());
+}
+
+#[tokio::test]
+async fn the_administrator_group_alone_admits() {
+    let world = world().await;
+    let mut browser = Browser::new(&world);
+    let reply = browser.sign_in_with(&world, "carol-sub", &["tailnet-admin"], json!({})).await;
+    assert_eq!(reply.location(), "/devices", "{}", reply.body);
+    assert_eq!(browser.get("/devices/admin").await.status, StatusCode::OK);
+    assert_eq!(browser.get("/devices").await.status, StatusCode::OK);
 }

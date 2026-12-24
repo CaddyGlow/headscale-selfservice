@@ -1,0 +1,96 @@
+{% extends "base.html" %}
+
+{% block title %}Tailnet administration{% endblock %}
+
+{% block layout %}wide{% endblock %}
+
+{% block header %}
+<form class="signout" method="post" action="{{ prefix }}/logout">
+  <a href="{{ home }}">My devices</a>
+  <span>{{ display }}</span>
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button type="submit" class="link">Sign out</button>
+</form>
+{% endblock %}
+
+{% block content %}
+{% if let Some(text) = notice %}<p class="notice" role="status">{{ text }}</p>{% endif %}
+
+<h1>Tailnet administration</h1>
+<p class="hint">Every user, device and unused enrollment key. Open a device to rename,
+log out or delete it.</p>
+{% if !recent_sign_in %}
+<form method="post" action="{{ prefix }}/reauth" class="create-key">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <p>Changes need a sign-in from the last {{ sign_in_minutes }} minutes. Looking needs none.</p>
+  <button type="submit">Sign in again</button>
+</form>
+{% endif %}
+
+<h2 class="section">Devices ({{ nodes.len() }})</h2>
+<div class="table">
+<table>
+<thead><tr><th>Name</th><th>Owner</th><th>Tags</th><th>Addresses</th><th>State</th><th>Last seen</th></tr></thead>
+<tbody>
+{% for node in nodes %}
+<tr>
+  <td><a href="{{ prefix }}/admin/nodes/{{ node.device.id }}">{{ node.device.name }}</a></td>
+  <td>{{ node.owner }}</td>
+  <td>{{ node.tags }}</td>
+  <td>{{ node.device.addresses }}</td>
+  <td><span class="state {% if node.device.online %}online{% else %}offline{% endif %}">{% if node.device.online %}online{% else %}offline{% endif %}</span></td>
+  <td>{{ node.device.last_seen }}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+
+<h2 class="section">Users ({{ users.len() }})</h2>
+<div class="table">
+<table>
+<thead><tr><th>ID</th><th>Name</th><th>Email</th><th>Created by</th><th>Devices</th><th>Unused keys</th></tr></thead>
+<tbody>
+{% for user in users %}
+<tr>
+  <td>{{ user.id }}</td>
+  <td>{{ user.name }}</td>
+  <td>{{ user.email }}</td>
+  <td>{% if user.sign_in %}sign-in{% else %}CLI{% endif %}</td>
+  <td>{{ user.devices }}</td>
+  <td>{{ user.keys }}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+
+<h2 class="section">Unused enrollment keys ({{ keys.len() }})</h2>
+{% if keys.is_empty() %}
+<p>None.</p>
+{% else %}
+<div class="table">
+<table>
+<thead><tr><th>Key</th><th>Owner</th><th>Tags</th><th>Use</th><th>Created</th><th>Expires</th>{% if recent_sign_in %}<th></th>{% endif %}</tr></thead>
+<tbody>
+{% for key in keys %}
+<tr>
+  <td>{{ key.key.id }}</td>
+  <td>{{ key.owner }}</td>
+  <td>{{ key.tags }}</td>
+  <td>{% if key.reusable %}reusable{% else %}once{% endif %}{% if key.key.ephemeral %}, ephemeral{% endif %}</td>
+  <td>{{ key.key.created }}</td>
+  <td>{{ key.key.expires }}</td>
+  {% if recent_sign_in %}<td>
+    <form method="post" action="{{ prefix }}/admin/keys/{{ key.key.id }}/expire">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <button type="submit" class="danger">Revoke</button>
+    </form>
+  </td>{% endif %}
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+{% endif %}
+{% endblock %}

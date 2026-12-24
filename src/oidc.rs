@@ -38,6 +38,8 @@ pub struct Identity {
     pub issuer: String,
     pub subject: String,
     pub display: String,
+    /// In an administrator group at this sign-in.
+    pub admin: bool,
 }
 
 #[derive(Debug)]
@@ -46,7 +48,8 @@ pub enum LoginError {
     Provider(String),
     /// The ID token failed validation.
     Token(String),
-    /// Valid token, but the person is in none of the allowed groups.
+    /// Valid token, but the person is in none of the allowed or
+    /// administrator groups.
     NotAllowed,
     /// Valid token, but its `amr` names none of the required methods, for
     /// example a password-only sign-in where a second factor is required.
@@ -186,7 +189,9 @@ impl Oidc {
         if audiences > 1 && claims.azp.as_deref() != Some(self.config.client_id.as_str()) {
             return Err(LoginError::Token("several audiences and azp is not this client".into()));
         }
-        if !claims.groups.iter().any(|group| self.config.allowed_groups.contains(group)) {
+        let in_any = |groups: &[String]| claims.groups.iter().any(|group| groups.contains(group));
+        let admin = in_any(&self.config.admin_groups);
+        if !admin && !in_any(&self.config.allowed_groups) {
             return Err(LoginError::NotAllowed);
         }
         if !satisfies_required_amr(&self.config.required_amr, &claims.amr) {
@@ -194,7 +199,7 @@ impl Oidc {
         }
         let display =
             claims.preferred_username.or(claims.email).or(claims.name).unwrap_or_else(|| claims.sub.clone());
-        Ok(Identity { issuer: self.config.issuer.clone(), subject: claims.sub, display })
+        Ok(Identity { issuer: self.config.issuer.clone(), subject: claims.sub, display, admin })
     }
 
     async fn validate(&self, token: &str, provider: &Arc<Provider>) -> Result<Claims, LoginError> {

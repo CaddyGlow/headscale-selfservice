@@ -9,6 +9,13 @@
 //! untagged keys for their own Headscale user only, and revokes only those.
 //! Creating one needs a recent sign-in, because a key carries its owner's
 //! network access to whoever holds it.
+//!
+//! Administrators, members of a configured group at sign-in, also get
+//! `/admin`: every user, device and unused key. They may rename, log out or
+//! delete any device and revoke any unused key. Every such change needs a
+//! recent sign-in, which also re-checks the group, so removing someone from
+//! it takes effect within that window for changes and at session expiry for
+//! reading. Non-administrators get 403 on every administrator route.
 
 use std::{
     sync::{Arc, Mutex},
@@ -73,6 +80,9 @@ struct Session {
     /// this field existed read as 0, which is never recent.
     #[serde(default)]
     signed_in: u64,
+    /// In an administrator group at sign-in. Older sessions read as false.
+    #[serde(default)]
+    admin: bool,
 }
 
 impl Session {
@@ -162,6 +172,57 @@ impl AppState {
         Ok(session)
     }
 
+    /// A signed-in administrator, for pages that only read.
+    fn admin_session(&self, jar: &PrivateCookieJar) -> Result<Session, AppError> {
+        let session = read_session(jar).ok_or(AppError::SignIn)?;
+        if !session.admin {
+            warn!(target: "audit", identity = %session.identifier, "refused: not an administrator");
+            return Err(AppError::NotAdmin);
+        }
+        Ok(session)
+    }
+
+    /// An administrator's form post. It also needs a recent sign-in, which
+    /// re-checks the administrator group.
+    fn authorize_admin_post(
+        &self,
+        jar: &PrivateCookieJar,
+        headers: &HeaderMap,
+        csrf: &str,
+    ) -> Result<Session, AppError> {
+        let session = self.authorize_post(jar, headers, csrf)?;
+        if !session.admin {
+            warn!(target: "audit", identity = %session.identifier, "refused: not an administrator");
+            return Err(AppError::NotAdmin);
+        }
+        if !session.recent(self.config().recent_sign_in) {
+            warn!(target: "audit", identity = %session.identifier, "refused admin change: sign-in not recent");
+            return Err(AppError::Forbidden(
+                "Administrator changes need a recent sign-in. Go back, choose Sign in again, then repeat the change.",
+            ));
+        }
+        Ok(session)
+    }
+
+    /// Any node, for administrators.
+    async fn any_node(&self, id: u64) -> Result<Node, AppError> {
+        self.0.headscale.node(id).await?.ok_or(AppError::Missing("There is no such device."))
+    }
+
+    async fn rename_node(&self, id: u64, name: &str) -> Result<(), AppError> {
+        match self.0.headscale.rename(id, name).await {
+            Ok(()) => Ok(()),
+            // Headscale 0.29 reports these as plain errors, so the gateway answers 500.
+            Err(headscale::Error::Status { body, .. }) if body.contains("not unique") => {
+                Err(AppError::BadRequest("Another device already has that name. Choose a different one."))
+            }
+            Err(headscale::Error::Status { body, .. }) if body.contains("renaming node") => {
+                Err(AppError::BadRequest("Headscale refused that name. Choose a shorter or simpler one."))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// The person's unused, unexpired, untagged keys, oldest first.
     async fn open_keys(&self, owner: &User) -> Result<Vec<PreAuthKey>, AppError> {
         let now = time::OffsetDateTime::now_utc();
@@ -171,7 +232,7 @@ impl AppState {
             .pre_auth_keys()
             .await?
             .into_iter()
-            .filter(|key| key_owned_by(owner, key) && !key.used && !expired(key, now))
+            .filter(|key| key_owned_by(owner, key) && open(key, now))
             .collect();
         keys.sort_by(|a, b| a.created_at.cmp(&b.created_at));
         Ok(keys)
@@ -190,6 +251,27 @@ impl AppState {
 
 fn owns(owner: &User, node: &Node) -> bool {
     node.tags.is_empty() && node.user.as_ref().is_some_and(|user| user.id == owner.id)
+}
+
+/// How administrators see a user: the email address if there is one, since
+/// a CLI user and a sign-in user may share a name.
+fn user_label(user: &User) -> String {
+    if !user.email.is_empty() {
+        user.email.clone()
+    } else if !user.name.is_empty() {
+        user.name.clone()
+    } else {
+        format!("user {}", user.id)
+    }
+}
+
+fn owner_label(node: &Node) -> String {
+    node.user.as_ref().map_or_else(|| "none".to_owned(), user_label)
+}
+
+/// A key that can still add a device.
+fn open(key: &PreAuthKey, now: time::OffsetDateTime) -> bool {
+    !key.used && !expired(key, now)
 }
 
 fn key_owned_by(owner: &User, key: &PreAuthKey) -> bool {
@@ -225,6 +307,18 @@ fn read_session(jar: &PrivateCookieJar) -> Option<Session> {
     (session.expires > now()).then_some(session)
 }
 
+/// A requested device name, lowercased and checked.
+fn requested_name(raw: &str) -> Result<String, AppError> {
+    let name = raw.trim().to_ascii_lowercase();
+    if valid_name(&name) {
+        Ok(name)
+    } else {
+        Err(AppError::BadRequest(
+            "Use 1 to 63 lowercase letters, digits and hyphens, not starting or ending with a hyphen.",
+        ))
+    }
+}
+
 /// A MagicDNS label: 1 to 63 lowercase letters, digits and inner hyphens.
 pub fn valid_name(name: &str) -> bool {
     let bytes = name.as_bytes();
@@ -247,6 +341,12 @@ pub fn router(state: AppState) -> Router {
         .route("/keys", post(create_key))
         .route("/keys/{id}/expire", post(expire_key))
         .route("/reauth", post(reauth))
+        .route("/admin", get(admin_index))
+        .route("/admin/nodes/{id}", get(admin_node))
+        .route("/admin/nodes/{id}/rename", post(admin_rename))
+        .route("/admin/nodes/{id}/expire", post(admin_expire))
+        .route("/admin/nodes/{id}/delete", get(admin_confirm_delete).post(admin_delete))
+        .route("/admin/keys/{id}/expire", post(admin_expire_key))
         .route("/style.css", get(stylesheet))
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(readiness));
@@ -293,10 +393,11 @@ async fn index(
         None => (Vec::new(), Vec::new()),
     };
     let home = state.config().home();
-    let max_age = state.config().key_sign_in_max_age;
+    let max_age = state.config().recent_sign_in;
     render(&DevicesPage {
         prefix: state.config().prefix(),
         home: &home,
+        admin: session.admin,
         display: &session.display,
         csrf: &session.csrf,
         notice: query.done.as_deref().and_then(notice),
@@ -339,7 +440,7 @@ async fn callback(
     let jar = jar.remove(state.removal(LOGIN_COOKIE));
     match finish_login(&state, login, query).await {
         Ok(session) => {
-            info!(target: "audit", identity = %session.identifier, "signed in");
+            info!(target: "audit", identity = %session.identifier, admin = session.admin, "signed in");
             let value = match serde_json::to_string(&session) {
                 Ok(value) => value,
                 Err(error) => return (jar, AppError::Internal(error.to_string())).into_response(),
@@ -383,6 +484,7 @@ async fn finish_login(
         csrf: random_token(),
         expires: now() + state.config().session_ttl.as_secs(),
         signed_in: now(),
+        admin: identity.admin,
     })
 }
 
@@ -440,28 +542,9 @@ async fn rename(
     Form(form): Form<RenameForm>,
 ) -> Result<Response, AppError> {
     let session = state.authorize_post(&jar, &headers, &form.csrf)?;
-    let name = form.name.trim().to_ascii_lowercase();
-    if !valid_name(&name) {
-        return Err(AppError::BadRequest(
-            "Use 1 to 63 lowercase letters, digits and hyphens, not starting or ending with a hyphen.",
-        ));
-    }
+    let name = requested_name(&form.name)?;
     state.owned_node(&session, id).await?;
-    match state.0.headscale.rename(id, &name).await {
-        Ok(()) => {}
-        // Headscale 0.29 reports these as plain errors, so the gateway answers 500.
-        Err(headscale::Error::Status { body, .. }) if body.contains("not unique") => {
-            return Err(AppError::BadRequest(
-                "Another device already has that name. Choose a different one.",
-            ));
-        }
-        Err(headscale::Error::Status { body, .. }) if body.contains("renaming node") => {
-            return Err(AppError::BadRequest(
-                "Headscale refused that name. Choose a shorter or simpler one.",
-            ));
-        }
-        Err(error) => return Err(error.into()),
-    }
+    state.rename_node(id, &name).await?;
     info!(target: "audit", identity = %session.identifier, node = id, new_name = %name, "renamed node");
     Ok(Redirect::to(&format!("{}?done=renamed", state.config().home())).into_response())
 }
@@ -492,6 +575,9 @@ async fn confirm_delete(
         prefix: state.config().prefix(),
         home: &home,
         csrf: &session.csrf,
+        action: state.url(&format!("/nodes/{id}/delete")),
+        cancel: home.clone(),
+        warning: None,
         device: DeviceView::from(node),
     })
 }
@@ -530,7 +616,7 @@ async fn create_key(
     Form(form): Form<KeyForm>,
 ) -> Result<Response, AppError> {
     let session = state.authorize_post(&jar, &headers, &form.csrf)?;
-    if !session.recent(state.config().key_sign_in_max_age) {
+    if !session.recent(state.config().recent_sign_in) {
         warn!(target: "audit", identity = %session.identifier, "refused key: sign-in not recent");
         return Err(AppError::Forbidden(
             "Creating a key needs a recent sign-in. Go back, choose Sign in again, then create the key.",
@@ -591,6 +677,166 @@ async fn expire_key(
     Ok(Redirect::to(&format!("{}?done=key-revoked", state.config().home())).into_response())
 }
 
+// ----------------------------------------------------------- administrators
+
+async fn admin_index(
+    State(state): State<AppState>,
+    jar: PrivateCookieJar,
+    Query(query): Query<IndexQuery>,
+) -> Result<Response, AppError> {
+    let session = state.admin_session(&jar)?;
+    let headscale = &state.0.headscale;
+    let (mut users, mut nodes, keys) =
+        tokio::try_join!(headscale.users(), headscale.nodes(), headscale.pre_auth_keys())?;
+    let now = time::OffsetDateTime::now_utc();
+    let mut keys: Vec<PreAuthKey> = keys.into_iter().filter(|key| open(key, now)).collect();
+    keys.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    users.sort_by_key(|user| user.id.parse::<u64>().unwrap_or(u64::MAX));
+    nodes.sort_by_cached_key(|node| (owner_label(node), DeviceView::display_name(node)));
+    let belongs = |user: &User, owner: &Option<User>| owner.as_ref().is_some_and(|owner| owner.id == user.id);
+    let user_views = users
+        .iter()
+        .map(|user| AdminUserView {
+            id: user.id.clone(),
+            name: user.name.clone(),
+            email: user.email.clone(),
+            sign_in: user.provider == "oidc",
+            devices: nodes.iter().filter(|node| belongs(user, &node.user)).count(),
+            keys: keys.iter().filter(|key| belongs(user, &key.user)).count(),
+        })
+        .collect();
+    let home = state.config().home();
+    let max_age = state.config().recent_sign_in;
+    render(&AdminPage {
+        prefix: state.config().prefix(),
+        home: &home,
+        display: &session.display,
+        csrf: &session.csrf,
+        notice: query.done.as_deref().and_then(notice),
+        users: user_views,
+        nodes: nodes.into_iter().map(AdminNodeView::from).collect(),
+        keys: keys.into_iter().map(AdminKeyView::from).collect(),
+        recent_sign_in: session.recent(max_age),
+        sign_in_minutes: max_age.as_secs() / 60,
+    })
+}
+
+async fn admin_node(
+    State(state): State<AppState>,
+    jar: PrivateCookieJar,
+    Path(id): Path<u64>,
+) -> Result<Response, AppError> {
+    let session = state.admin_session(&jar)?;
+    let node = state.any_node(id).await?;
+    let home = state.config().home();
+    let max_age = state.config().recent_sign_in;
+    render(&AdminNodePage {
+        prefix: state.config().prefix(),
+        home: &home,
+        display: &session.display,
+        csrf: &session.csrf,
+        node: AdminNodeView::from(node),
+        recent_sign_in: session.recent(max_age),
+        sign_in_minutes: max_age.as_secs() / 60,
+    })
+}
+
+fn admin_done(state: &AppState, code: &str) -> Response {
+    Redirect::to(&format!("{}?done={code}", state.url("/admin"))).into_response()
+}
+
+async fn admin_rename(
+    State(state): State<AppState>,
+    jar: PrivateCookieJar,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+    Form(form): Form<RenameForm>,
+) -> Result<Response, AppError> {
+    let session = state.authorize_admin_post(&jar, &headers, &form.csrf)?;
+    let name = requested_name(&form.name)?;
+    let node = state.any_node(id).await?;
+    state.rename_node(id, &name).await?;
+    info!(target: "audit", identity = %session.identifier, admin = true, node = id, owner = %owner_label(&node), new_name = %name, "renamed node");
+    Ok(admin_done(&state, "renamed"))
+}
+
+async fn admin_expire(
+    State(state): State<AppState>,
+    jar: PrivateCookieJar,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+    Form(form): Form<CsrfForm>,
+) -> Result<Response, AppError> {
+    let session = state.authorize_admin_post(&jar, &headers, &form.csrf)?;
+    let node = state.any_node(id).await?;
+    state.0.headscale.expire(id).await?;
+    info!(target: "audit", identity = %session.identifier, admin = true, node = id, owner = %owner_label(&node), "expired node");
+    Ok(admin_done(&state, "expired"))
+}
+
+async fn admin_confirm_delete(
+    State(state): State<AppState>,
+    jar: PrivateCookieJar,
+    Path(id): Path<u64>,
+) -> Result<Response, AppError> {
+    let session = state.admin_session(&jar)?;
+    let node = state.any_node(id).await?;
+    let home = state.config().home();
+    let warning = (!node.tags.is_empty()).then(|| {
+        format!(
+            "This device is tagged {}: it is a server or shared device, and services may depend on it.",
+            node.tags.join(", ")
+        )
+    });
+    render(&ConfirmDelete {
+        prefix: state.config().prefix(),
+        home: &home,
+        csrf: &session.csrf,
+        action: state.url(&format!("/admin/nodes/{id}/delete")),
+        cancel: state.url(&format!("/admin/nodes/{id}")),
+        warning,
+        device: DeviceView::from(node),
+    })
+}
+
+async fn admin_delete(
+    State(state): State<AppState>,
+    jar: PrivateCookieJar,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+    Form(form): Form<CsrfForm>,
+) -> Result<Response, AppError> {
+    let session = state.authorize_admin_post(&jar, &headers, &form.csrf)?;
+    let node = state.any_node(id).await?;
+    state.0.headscale.delete(id).await?;
+    info!(target: "audit", identity = %session.identifier, admin = true, node = id, owner = %owner_label(&node), name = %DeviceView::display_name(&node), "deleted node");
+    Ok(admin_done(&state, "deleted"))
+}
+
+async fn admin_expire_key(
+    State(state): State<AppState>,
+    jar: PrivateCookieJar,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+    Form(form): Form<CsrfForm>,
+) -> Result<Response, AppError> {
+    let session = state.authorize_admin_post(&jar, &headers, &form.csrf)?;
+    let id = id.to_string();
+    let now = time::OffsetDateTime::now_utc();
+    let key = state
+        .0
+        .headscale
+        .pre_auth_keys()
+        .await?
+        .into_iter()
+        .find(|key| key.id == id && open(key, now))
+        .ok_or(AppError::Missing("There is no such unused key."))?;
+    state.0.headscale.expire_pre_auth_key(&id).await?;
+    let owner = key.user.as_ref().map_or_else(|| "none".to_owned(), user_label);
+    info!(target: "audit", identity = %session.identifier, admin = true, key = %id, owner = %owner, tags = ?key.acl_tags, "revoked key");
+    Ok(admin_done(&state, "key-revoked"))
+}
+
 /// Ready when Headscale answers an authenticated request with the panel's API
 /// key, which is the path every page takes. The body stays generic because the
 /// route is public; the log carries the reason.
@@ -644,10 +890,17 @@ struct DeviceView {
     expiry: String,
 }
 
+impl DeviceView {
+    /// The MagicDNS name, or the reported hostname before one is set.
+    fn display_name(node: &Node) -> String {
+        if node.given_name.is_empty() { node.name.clone() } else { node.given_name.clone() }
+    }
+}
+
 impl From<Node> for DeviceView {
     fn from(node: Node) -> Self {
         Self {
-            name: if node.given_name.is_empty() { node.name.clone() } else { node.given_name },
+            name: Self::display_name(&node),
             hostname: node.name,
             addresses: node.ip_addresses.join(", "),
             online: node.online,
@@ -680,6 +933,46 @@ impl From<PreAuthKey> for KeyView {
     }
 }
 
+struct AdminNodeView {
+    device: DeviceView,
+    owner: String,
+    tags: String,
+}
+
+impl From<Node> for AdminNodeView {
+    fn from(node: Node) -> Self {
+        Self { owner: owner_label(&node), tags: node.tags.join(", "), device: DeviceView::from(node) }
+    }
+}
+
+struct AdminUserView {
+    id: String,
+    name: String,
+    email: String,
+    /// Created by a sign-in rather than with the CLI.
+    sign_in: bool,
+    devices: usize,
+    keys: usize,
+}
+
+struct AdminKeyView {
+    owner: String,
+    tags: String,
+    reusable: bool,
+    key: KeyView,
+}
+
+impl From<PreAuthKey> for AdminKeyView {
+    fn from(key: PreAuthKey) -> Self {
+        Self {
+            owner: key.user.as_ref().map_or_else(|| "none".to_owned(), user_label),
+            tags: key.acl_tags.join(", "),
+            reusable: key.reusable,
+            key: KeyView::from(key),
+        }
+    }
+}
+
 /// `2026-12-23T10:15:30.123Z` becomes `2026-12-23 10:15 UTC`.
 fn short_time(text: &str) -> String {
     if text.len() >= 16 && text.as_bytes()[10] == b'T' {
@@ -694,6 +987,8 @@ fn short_time(text: &str) -> String {
 struct DevicesPage<'a> {
     prefix: &'a str,
     home: &'a str,
+    /// Shows the link to the administrator pages.
+    admin: bool,
     display: &'a str,
     csrf: &'a str,
     notice: Option<&'static str>,
@@ -723,7 +1018,37 @@ struct ConfirmDelete<'a> {
     prefix: &'a str,
     home: &'a str,
     csrf: &'a str,
+    action: String,
+    cancel: String,
+    warning: Option<String>,
     device: DeviceView,
+}
+
+#[derive(Template)]
+#[template(path = "admin.html")]
+struct AdminPage<'a> {
+    prefix: &'a str,
+    home: &'a str,
+    display: &'a str,
+    csrf: &'a str,
+    notice: Option<&'static str>,
+    users: Vec<AdminUserView>,
+    nodes: Vec<AdminNodeView>,
+    keys: Vec<AdminKeyView>,
+    recent_sign_in: bool,
+    sign_in_minutes: u64,
+}
+
+#[derive(Template)]
+#[template(path = "admin_node.html")]
+struct AdminNodePage<'a> {
+    prefix: &'a str,
+    home: &'a str,
+    display: &'a str,
+    csrf: &'a str,
+    node: AdminNodeView,
+    recent_sign_in: bool,
+    sign_in_minutes: u64,
 }
 
 #[derive(Template)]
@@ -750,6 +1075,9 @@ fn render(template: &impl Template) -> Result<Response, AppError> {
 enum AppError {
     SignIn,
     NotFound,
+    /// 404 with its own message, for administrator pages.
+    Missing(&'static str),
+    NotAdmin,
     BadRequest(&'static str),
     Forbidden(&'static str),
     Login(LoginError),
@@ -780,6 +1108,15 @@ impl IntoResponse for AppError {
                 status: StatusCode::NOT_FOUND,
                 title: "Not found",
                 message: "There is no such device among yours.",
+            },
+            Self::Missing(message) => {
+                ErrorPage { status: StatusCode::NOT_FOUND, title: "Not found", message }
+            }
+            Self::NotAdmin => ErrorPage {
+                status: StatusCode::FORBIDDEN,
+                title: "Administrators only",
+                message: "This page is for tailnet administrators. If you were just added to the \
+                          administrator group, sign out and sign in again.",
             },
             Self::BadRequest(message) => {
                 ErrorPage { status: StatusCode::BAD_REQUEST, title: "Cannot do that", message }

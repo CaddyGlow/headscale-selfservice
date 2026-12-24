@@ -23,8 +23,9 @@ pub struct Config {
     /// At least 64 bytes; encrypts and authenticates the session cookies.
     pub session_key: Vec<u8>,
     pub session_ttl: Duration,
-    /// Creating an enrollment key needs a sign-in at most this old.
-    pub key_sign_in_max_age: Duration,
+    /// Creating an enrollment key, and every administrator change, needs a
+    /// sign-in at most this old.
+    pub recent_sign_in: Duration,
 }
 
 #[derive(Clone)]
@@ -33,8 +34,12 @@ pub struct OidcConfig {
     pub issuer: String,
     pub client_id: String,
     pub client_secret: String,
-    /// A person must be in at least one of these groups (the `groups` claim).
+    /// A person must be in at least one of these groups (the `groups` claim),
+    /// or in an administrator group.
     pub allowed_groups: Vec<String>,
+    /// Members of these groups also see and manage every user's devices and
+    /// keys. Empty means the panel has no administrators.
+    pub admin_groups: Vec<String>,
     /// When not empty, the `amr` claim must name at least one of these
     /// methods, such as `mfa` for a sign-in with a second factor.
     pub required_amr: Vec<String>,
@@ -59,6 +64,9 @@ impl Config {
             !allowed_groups.is_empty(),
             "HSS_OIDC_ALLOWED_GROUPS must name at least one group; an empty list would admit every account"
         );
+
+        let admin_groups = split_list(&var_or("HSS_OIDC_ADMIN_GROUPS", ""));
+        ensure_separate(&allowed_groups, &admin_groups)?;
 
         let required_amr = split_list(&var_or("HSS_OIDC_REQUIRED_AMR", ""));
 
@@ -88,10 +96,16 @@ impl Config {
             .context("HSS_SESSION_TTL_MINUTES must be a whole number of minutes")?;
         ensure!((5..=1440).contains(&ttl_minutes), "HSS_SESSION_TTL_MINUTES must be between 5 and 1440");
 
-        let key_minutes: u64 = var_or("HSS_KEY_SIGN_IN_MINUTES", "15")
+        // HSS_KEY_SIGN_IN_MINUTES is the 0.2 name, still read when the new one is unset.
+        let recent_name = if std::env::var("HSS_RECENT_SIGN_IN_MINUTES").is_ok() {
+            "HSS_RECENT_SIGN_IN_MINUTES"
+        } else {
+            "HSS_KEY_SIGN_IN_MINUTES"
+        };
+        let recent_minutes: u64 = var_or(recent_name, "15")
             .parse()
-            .context("HSS_KEY_SIGN_IN_MINUTES must be a whole number of minutes")?;
-        ensure!((1..=120).contains(&key_minutes), "HSS_KEY_SIGN_IN_MINUTES must be between 1 and 120");
+            .with_context(|| format!("{recent_name} must be a whole number of minutes"))?;
+        ensure!((1..=120).contains(&recent_minutes), "{recent_name} must be between 1 and 120");
 
         Ok(Self {
             listen,
@@ -101,6 +115,7 @@ impl Config {
                 client_id: var("HSS_OIDC_CLIENT_ID")?,
                 client_secret: read_secret_text(&var("HSS_OIDC_CLIENT_SECRET_FILE")?)?,
                 allowed_groups,
+                admin_groups,
                 required_amr,
                 signing_algorithm,
             },
@@ -109,7 +124,7 @@ impl Config {
             login_server,
             session_key,
             session_ttl: Duration::from_secs(ttl_minutes * 60),
-            key_sign_in_max_age: Duration::from_secs(key_minutes * 60),
+            recent_sign_in: Duration::from_secs(recent_minutes * 60),
         })
     }
 
@@ -204,6 +219,17 @@ fn read_secret_text(path: &str) -> Result<String> {
     Ok(text)
 }
 
+/// An administrator group that is also an allowed group would make every
+/// member an administrator, which is never what the configuration meant.
+fn ensure_separate(allowed: &[String], admin: &[String]) -> Result<()> {
+    if let Some(shared) = admin.iter().find(|group| allowed.contains(group)) {
+        bail!(
+            "HSS_OIDC_ADMIN_GROUPS repeats {shared} from HSS_OIDC_ALLOWED_GROUPS; that would make every member an administrator"
+        );
+    }
+    Ok(())
+}
+
 /// A comma-separated list, without blanks.
 fn split_list(value: &str) -> Vec<String> {
     value.split(',').map(str::trim).filter(|item| !item.is_empty()).map(str::to_owned).collect()
@@ -217,6 +243,14 @@ mod tests {
     fn lists_drop_blanks() {
         assert_eq!(split_list(" mfa, otp ,,"), ["mfa", "otp"]);
         assert!(split_list("").is_empty());
+    }
+
+    #[test]
+    fn admin_groups_must_differ_from_allowed_groups() {
+        let list = |items: &[&str]| items.iter().map(|item| item.to_string()).collect::<Vec<_>>();
+        assert!(ensure_separate(&list(&["tailnet"]), &list(&["tailnet-admin"])).is_ok());
+        assert!(ensure_separate(&list(&["tailnet"]), &[]).is_ok());
+        assert!(ensure_separate(&list(&["tailnet", "staff"]), &list(&["ops", "staff"])).is_err());
     }
 
     #[test]

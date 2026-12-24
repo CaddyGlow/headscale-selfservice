@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+
+{% block title %}{{ node.device.name }}{% endblock %}
+
+{% block header %}
+<form class="signout" method="post" action="{{ prefix }}/logout">
+  <a href="{{ home }}">My devices</a>
+  <span>{{ display }}</span>
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button type="submit" class="link">Sign out</button>
+</form>
+{% endblock %}
+
+{% block content %}
+<p><a href="{{ prefix }}/admin">All devices</a></p>
+<section class="device">
+  <div class="summary">
+    <h1>{{ node.device.name }}</h1>
+    <span class="state {% if node.device.online %}online{% else %}offline{% endif %}">{% if node.device.online %}online{% else %}offline{% endif %}</span>
+  </div>
+  <dl>
+    <dt>Owner</dt><dd>{{ node.owner }}</dd>
+    <dt>Tags</dt><dd>{% if node.tags.is_empty() %}none{% else %}{{ node.tags }}{% endif %}</dd>
+    <dt>Hostname</dt><dd>{{ node.device.hostname }}</dd>
+    <dt>Addresses</dt><dd>{{ node.device.addresses }}</dd>
+    <dt>Last seen</dt><dd>{{ node.device.last_seen }}</dd>
+    <dt>Key expiry</dt><dd>{{ node.device.expiry }}</dd>
+    <dt>Node ID</dt><dd>{{ node.device.id }}</dd>
+  </dl>
+  {% if recent_sign_in %}
+  <div class="actions">
+    <form method="post" action="{{ prefix }}/admin/nodes/{{ node.device.id }}/rename" class="rename">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <label>New name <input name="name" value="{{ node.device.name }}" required maxlength="63" pattern="[a-z0-9]([a-z0-9\-]{0,61}[a-z0-9])?" autocomplete="off" spellcheck="false"></label>
+      <button type="submit">Rename</button>
+    </form>
+    <form method="post" action="{{ prefix }}/admin/nodes/{{ node.device.id }}/expire">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <button type="submit" title="The device must sign in again before it reconnects">Log out</button>
+    </form>
+    <a class="button danger" href="{{ prefix }}/admin/nodes/{{ node.device.id }}/delete">Delete</a>
+  </div>
+  {% else %}
+  <form method="post" action="{{ prefix }}/reauth" class="create-key">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <p>Changes need a sign-in from the last {{ sign_in_minutes }} minutes. Looking needs none.</p>
+  <button type="submit">Sign in again</button>
+</form>
+  {% endif %}
+</section>
+{% endblock %}

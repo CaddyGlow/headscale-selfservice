@@ -9,8 +9,12 @@ the same OpenID Connect account they use for `tailscale up`, see their own devic
 - create an enrollment key (a single-use pre-auth key) for an app or a device that cannot open
   a browser, and revoke their own unused keys
 
+Members of an administrator group also get an administration page: every user, device and
+unused key, and the same rename, log-out and delete actions on any device, plus revoking any
+unused key. See [Administrators](#administrators).
+
 That is all it does. It cannot tag or untag devices, approve routes, create tagged or reusable
-keys, manage users or edit the policy. Those stay with an administrator.
+keys, create or delete users or edit the policy. Those stay with the Headscale CLI.
 
 It is one static binary (about 9 MB as a `scratch` container image), server-rendered HTML with
 no JavaScript, and it keeps no database.
@@ -47,7 +51,7 @@ no browser is involved. The panel therefore keeps keys narrow:
 - Keys are always single-use and untagged. A person chooses 1 hour or 1 day, and whether the
   device is ephemeral. If Headscale ever returns a key with other settings, the panel expires
   it at once and shows an error.
-- Creating a key needs a sign-in no older than `HSS_KEY_SIGN_IN_MINUTES` (15 by default).
+- Creating a key needs a sign-in no older than `HSS_RECENT_SIGN_IN_MINUTES` (15 by default).
   Otherwise the page offers "Sign in again", which ends the session and goes back to the
   identity provider. A copied session cookie alone cannot mint keys, because getting a fresh
   sign-in takes the provider's session or the person's second factor.
@@ -56,12 +60,33 @@ no browser is involved. The panel therefore keeps keys narrow:
   is limited to those keys, including ones an administrator made for that person.
 - A person may hold at most five unused keys.
 
+### Administrators
+
+Set `HSS_OIDC_ADMIN_GROUPS` to one or more groups, separate from the allowed groups (the panel
+refuses to start if they overlap, since that would make every member an administrator).
+Membership is read from the ID token at sign-in, and members may sign in even when they are in
+no allowed group. Administrators see an Administration link and `/admin`, which lists:
+
+- every device, tagged ones included, with its owner, tags, addresses and last contact
+- every Headscale user, whether a sign-in or the CLI created it, with device and key counts
+- every unused, unexpired key, with owner, tags and whether it is reusable, never its value
+
+Opening a device offers rename, log out and delete. Deleting a tagged device shows a warning,
+because servers and shared devices carry tags. Unused keys can be revoked from the list.
+
+Reading needs only a session. Every change needs a sign-in no older than
+`HSS_RECENT_SIGN_IN_MINUTES`, and that sign-in re-reads the groups. Removing someone from the
+administrator group therefore stops their changes within that window, and their reading when
+their session expires. Everyone else gets 403 from every administrator route. Each change is
+logged with `admin=true`, the device or key, and its owner.
+
 Other protections:
 
 - Sign-in is the authorization code flow with PKCE (S256), `state` and a nonce. The ID token's
   signature is checked against the provider's JWKS, along with issuer, audience and expiry,
   and `azp` when the token names several audiences. Only one configured algorithm is accepted.
-- Sign-in requires membership of at least one configured group (the `groups` claim).
+- Sign-in requires membership of at least one allowed or administrator group (the `groups`
+  claim).
 - Every form post needs the session's CSRF token and a same-origin `Origin` (or `Referer`)
   header. Cookies are `HttpOnly`, `Secure`, `SameSite=Lax`, scoped to the panel's path, and
   encrypted and authenticated (AES-GCM, through `axum-extra`'s private cookie jar).
@@ -96,14 +121,15 @@ All configuration is environment variables. Secrets are read only from files.
 | `HSS_OIDC_ISSUER` | required | Issuer URL, compared exactly with discovery and the `iss` claim. |
 | `HSS_OIDC_CLIENT_ID` | required | OIDC client id. |
 | `HSS_OIDC_CLIENT_SECRET_FILE` | required | File holding the client secret. Sent with HTTP Basic authentication. |
-| `HSS_OIDC_ALLOWED_GROUPS` | required | Comma-separated groups; a person must be in at least one. |
+| `HSS_OIDC_ALLOWED_GROUPS` | required | Comma-separated groups; a person must be in at least one, or in an administrator group. |
+| `HSS_OIDC_ADMIN_GROUPS` | empty | Comma-separated administrator groups, none of them an allowed group. Empty means no administration page. |
 | `HSS_OIDC_REQUIRED_AMR` | empty | Comma-separated authentication methods; when set, the ID token's `amr` must name at least one, or the sign-in is refused. See [Requiring a second factor](#requiring-a-second-factor). |
 | `HSS_OIDC_SIGNING_ALG` | `RS256` | The one ID-token algorithm accepted: `RS256`, `RS384`, `RS512`, `PS256`, `ES256` or `EdDSA`. |
 | `HSS_HEADSCALE_URL` | `http://127.0.0.1:8080` | Headscale's HTTP listener (the REST API is under `/api/v1`). |
 | `HSS_HEADSCALE_API_KEY_FILE` | required | File holding the Headscale API key. |
 | `HSS_SESSION_KEY_FILE` | required | File holding at least 64 random bytes, e.g. `head -c 64 /dev/urandom`. |
 | `HSS_SESSION_TTL_MINUTES` | `480` | Session lifetime, 5 to 1440. |
-| `HSS_KEY_SIGN_IN_MINUTES` | `15` | How recent a sign-in must be to create an enrollment key, 1 to 120. |
+| `HSS_RECENT_SIGN_IN_MINUTES` | `15` | How recent a sign-in must be to create an enrollment key or make an administrator change, 1 to 120. The 0.2 name `HSS_KEY_SIGN_IN_MINUTES` is still read when this one is unset. |
 | `HSS_LOGIN_SERVER` | origin of `HSS_PUBLIC_URL` | Shown in the `tailscale up --login-server` hint. |
 | `HSS_LISTEN` | `127.0.0.1:8090` | Listen address. Use `0.0.0.0:8090` inside a bridged container. |
 | `HSS_LOG` | `info` | Log filter, in `tracing` `EnvFilter` syntax. |
