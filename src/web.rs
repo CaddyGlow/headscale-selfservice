@@ -95,6 +95,49 @@ impl Session {
 struct LoginCookie {
     pending: PendingLogin,
     expires: u64,
+    #[serde(default)]
+    return_to: ReturnTo,
+}
+
+/// Where a finished sign-in lands. Only these pages exist as targets, so a
+/// `next` value can never send the browser anywhere else.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum ReturnTo {
+    #[default]
+    Devices,
+    Admin,
+    AdminNode(u64),
+}
+
+impl ReturnTo {
+    /// Anything unrecognised means the device list.
+    fn parse(next: &str) -> Self {
+        match next {
+            "admin" => Self::Admin,
+            _ => next
+                .strip_prefix("admin/nodes/")
+                .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|id| id.parse().ok())
+                .map_or(Self::Devices, Self::AdminNode),
+        }
+    }
+
+    fn next(self) -> Option<String> {
+        match self {
+            Self::Devices => None,
+            Self::Admin => Some("admin".to_owned()),
+            Self::AdminNode(id) => Some(format!("admin/nodes/{id}")),
+        }
+    }
+
+    /// Administrator pages only for administrators; everyone else goes home.
+    fn path(self, state: &AppState, admin: bool) -> String {
+        match self {
+            Self::Admin if admin => state.url("/admin"),
+            Self::AdminNode(id) if admin => state.url(&format!("/admin/nodes/{id}")),
+            _ => state.config().home(),
+        }
+    }
 }
 
 impl AppState {
@@ -411,13 +454,24 @@ async fn index(
     })
 }
 
-async fn login(State(state): State<AppState>, jar: PrivateCookieJar) -> Result<Response, AppError> {
-    if read_session(&jar).is_some() {
-        return Ok(Redirect::to(&state.config().home()).into_response());
+#[derive(Deserialize)]
+struct LoginQuery {
+    next: Option<String>,
+}
+
+async fn login(
+    State(state): State<AppState>,
+    jar: PrivateCookieJar,
+    Query(query): Query<LoginQuery>,
+) -> Result<Response, AppError> {
+    let return_to = ReturnTo::parse(query.next.as_deref().unwrap_or_default());
+    if let Some(session) = read_session(&jar) {
+        return Ok(Redirect::to(&return_to.path(&state, session.admin)).into_response());
     }
     let (url, pending) = state.0.oidc.begin(&state.config().redirect_uri()).await.map_err(AppError::Login)?;
-    let value = serde_json::to_string(&LoginCookie { pending, expires: now() + LOGIN_TTL.as_secs() })
-        .map_err(|error| AppError::Internal(error.to_string()))?;
+    let value =
+        serde_json::to_string(&LoginCookie { pending, expires: now() + LOGIN_TTL.as_secs(), return_to })
+            .map_err(|error| AppError::Internal(error.to_string()))?;
     let jar = jar.add(state.cookie(LOGIN_COOKIE, value, LOGIN_TTL));
     Ok((jar, Redirect::to(url.as_str())).into_response())
 }
@@ -436,6 +490,7 @@ async fn callback(
 ) -> Response {
     let login: Option<LoginCookie> =
         jar.get(LOGIN_COOKIE).and_then(|cookie| serde_json::from_str(cookie.value()).ok());
+    let return_to = login.as_ref().map(|login| login.return_to).unwrap_or_default();
     // The login cookie is single-use whatever happens next.
     let jar = jar.remove(state.removal(LOGIN_COOKIE));
     match finish_login(&state, login, query).await {
@@ -446,7 +501,7 @@ async fn callback(
                 Err(error) => return (jar, AppError::Internal(error.to_string())).into_response(),
             };
             let jar = jar.add(state.cookie(SESSION_COOKIE, value, state.config().session_ttl));
-            (jar, Redirect::to(&state.config().home())).into_response()
+            (jar, Redirect::to(&return_to.path(&state, session.admin))).into_response()
         }
         Err(error) => (jar, error).into_response(),
     }
@@ -492,6 +547,15 @@ async fn finish_login(
 struct CsrfForm {
     #[serde(default)]
     csrf: String,
+}
+
+#[derive(Deserialize)]
+struct ReauthForm {
+    #[serde(default)]
+    csrf: String,
+    /// The page to come back to, as `ReturnTo::parse` reads it.
+    #[serde(default)]
+    next: String,
 }
 
 #[derive(Deserialize)]
@@ -596,17 +660,22 @@ async fn delete(
     Ok(Redirect::to(&format!("{}?done=deleted", state.config().home())).into_response())
 }
 
-/// End the session and start a fresh sign-in, for actions that need one.
+/// End the session and start a fresh sign-in, for actions that need one. The
+/// sign-in comes back to the page it was started from.
 async fn reauth(
     State(state): State<AppState>,
     jar: PrivateCookieJar,
     headers: HeaderMap,
-    Form(form): Form<CsrfForm>,
+    Form(form): Form<ReauthForm>,
 ) -> Result<Response, AppError> {
     let session = state.authorize_post(&jar, &headers, &form.csrf)?;
     info!(target: "audit", identity = %session.identifier, "signing in again");
     let jar = jar.remove(state.removal(SESSION_COOKIE));
-    Ok((jar, Redirect::to(&state.url("/login"))).into_response())
+    let login = match ReturnTo::parse(&form.next).next() {
+        Some(next) => format!("{}?next={next}", state.url("/login")),
+        None => state.url("/login"),
+    };
+    Ok((jar, Redirect::to(&login)).into_response())
 }
 
 async fn create_key(
@@ -1263,6 +1332,27 @@ mod tests {
         assert!(expired(&key(Some("soon")), now));
         assert!(expired(&key(Some("2000-01-01T00:00:00Z")), now));
         assert!(!expired(&key(Some("2999-01-01T00:00:00.123456789Z")), now));
+    }
+
+    #[test]
+    fn return_targets_are_only_panel_pages() {
+        assert_eq!(ReturnTo::parse("admin"), ReturnTo::Admin);
+        assert_eq!(ReturnTo::parse("admin/nodes/12"), ReturnTo::AdminNode(12));
+        for other in [
+            "",
+            "devices",
+            "admin/",
+            "admin/nodes/",
+            "admin/nodes/+12",
+            "admin/nodes/12/delete",
+            "https://evil.test",
+            "//evil.test",
+            "/admin",
+        ] {
+            assert_eq!(ReturnTo::parse(other), ReturnTo::Devices, "{other:?}");
+        }
+        assert_eq!(ReturnTo::AdminNode(12).next().as_deref(), Some("admin/nodes/12"));
+        assert_eq!(ReturnTo::Devices.next(), None);
     }
 
     #[test]

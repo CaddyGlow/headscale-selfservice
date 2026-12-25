@@ -65,7 +65,8 @@ no browser is involved. The panel therefore keeps keys narrow:
 Set `HSS_OIDC_ADMIN_GROUPS` to one or more groups, separate from the allowed groups (the panel
 refuses to start if they overlap, since that would make every member an administrator).
 Membership is read from the ID token at sign-in, and members may sign in even when they are in
-no allowed group. Administrators see an Administration link and `/admin`, which lists:
+no allowed group. Administrators get two tabs in the header, My devices and Administration.
+The administration page, `/admin`, lists:
 
 - every device, tagged ones included, with its owner, tags, addresses and last contact
 - every Headscale user, whether a sign-in or the CLI created it, with device and key counts
@@ -75,7 +76,9 @@ Opening a device offers rename, log out and delete. Deleting a tagged device sho
 because servers and shared devices carry tags. Unused keys can be revoked from the list.
 
 Reading needs only a session. Every change needs a sign-in no older than
-`HSS_RECENT_SIGN_IN_MINUTES`, and that sign-in re-reads the groups. Removing someone from the
+`HSS_RECENT_SIGN_IN_MINUTES`, and that sign-in re-reads the groups. "Sign in again" comes back
+to the page it was started from; the only possible targets are the device list, the
+administration page and a device there, so it cannot redirect anywhere else. Removing someone from the
 administrator group therefore stops their changes within that window, and their reading when
 their session expires. Everyone else gets 403 from every administrator route. Each change is
 logged with `admin=true`, the device or key, and its owner.

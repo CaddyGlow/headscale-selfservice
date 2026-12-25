@@ -491,7 +491,19 @@ impl Browser {
         groups: &[&str],
         claims_override: Value,
     ) -> Reply {
-        let start = self.get("/devices/login").await;
+        self.sign_in_from(world, "/devices/login", subject, groups, claims_override).await
+    }
+
+    /// The same flow, started from `login`, e.g. `/devices/login?next=admin`.
+    async fn sign_in_from(
+        &mut self,
+        world: &World,
+        login: &str,
+        subject: &str,
+        groups: &[&str],
+        claims_override: Value,
+    ) -> Reply {
+        let start = self.get(login).await;
         assert_eq!(start.status, StatusCode::SEE_OTHER);
         let authorize = Url::parse(start.location()).unwrap();
         assert!(authorize.as_str().starts_with(&format!("{}/authorize?", world.idp.issuer)));
@@ -1074,4 +1086,61 @@ async fn the_administrator_group_alone_admits() {
     assert_eq!(reply.location(), "/devices", "{}", reply.body);
     assert_eq!(browser.get("/devices/admin").await.status, StatusCode::OK);
     assert_eq!(browser.get("/devices").await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn administrators_switch_views_with_tabs() {
+    let world = world().await;
+    let mut browser = Browser::new(&world);
+    let admin = browser.sign_in_admin(&world, "alice-sub").await;
+    assert!(
+        admin.body.contains(r#"href="/devices/admin" aria-current="page">Administration"#),
+        "{}",
+        admin.body
+    );
+    assert!(admin.body.contains(r#"href="/devices">My devices"#));
+    let devices = browser.get("/devices").await;
+    assert!(devices.body.contains(r#"href="/devices" aria-current="page">My devices"#));
+    assert!(devices.body.contains(r#"href="/devices/admin">Administration"#));
+    let node = browser.get("/devices/admin/nodes/12").await;
+    assert!(node.body.contains(r#"aria-current="page">Administration"#));
+
+    let mut member = Browser::new(&world);
+    let page = member.sign_in(&world, "bob-sub").await;
+    assert!(!page.body.contains(r#"class="tabs""#));
+    assert!(!page.body.contains("Administration"));
+}
+
+#[tokio::test]
+async fn signing_in_again_returns_to_the_page_it_started_from() {
+    let world = world_configured(API_KEY, Duration::ZERO).await;
+    let admin_groups = ["tailnet", "tailnet-admin"];
+    let mut browser = Browser::new(&world);
+    browser.sign_in_admin(&world, "alice-sub").await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+
+    let page = browser.get("/devices/admin").await;
+    assert!(page.body.contains(r#"name="next" value="admin""#));
+    let reply = browser.post("/devices/reauth", &[("csrf", &page.csrf()), ("next", "admin")]).await;
+    assert_eq!(reply.location(), "/devices/login?next=admin");
+    let back = browser.sign_in_from(&world, reply.location(), "alice-sub", &admin_groups, json!({})).await;
+    assert_eq!(back.location(), "/devices/admin");
+
+    // The new sign-in counts as recent within its own second.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let node = browser.get("/devices/admin/nodes/12").await;
+    assert!(node.body.contains(r#"name="next" value="admin/nodes/12""#));
+    let reply = browser.post("/devices/reauth", &[("csrf", &node.csrf()), ("next", "admin/nodes/12")]).await;
+    assert_eq!(reply.location(), "/devices/login?next=admin/nodes/12");
+    let back = browser.sign_in_from(&world, reply.location(), "alice-sub", &admin_groups, json!({})).await;
+    assert_eq!(back.location(), "/devices/admin/nodes/12");
+
+    // Anything else, or a target the person may not see, lands on the device list.
+    let csrf = browser.get("/devices").await.csrf();
+    let reply = browser.post("/devices/reauth", &[("csrf", &csrf), ("next", "https://evil.test")]).await;
+    assert_eq!(reply.location(), "/devices/login");
+    let mut member = Browser::new(&world);
+    let landed =
+        member.sign_in_from(&world, "/devices/login?next=admin", "bob-sub", &["tailnet"], json!({})).await;
+    assert_eq!(landed.location(), "/devices");
 }

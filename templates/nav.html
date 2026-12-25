@@ -1,0 +1,6 @@
+{% macro tabs(prefix, home, current) %}
+<nav class="tabs" aria-label="Views">
+  <a href="{{ home }}"{% if current == "devices" %} aria-current="page"{% endif %}>My devices</a>
+  <a href="{{ prefix }}/admin"{% if current == "admin" %} aria-current="page"{% endif %}>Administration</a>
+</nav>
+{% endmacro %}

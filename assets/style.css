@@ -34,6 +34,7 @@ body {
 
 header {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
   gap: 1rem;
@@ -43,6 +44,18 @@ header {
 }
 
 .brand { font-weight: 600; color: var(--fg); text-decoration: none; }
+
+/* Sits right after the brand: the auto margin takes the free space. */
+.tabs { display: flex; gap: 0.25rem; margin-right: auto; }
+.tabs a {
+  padding: 0.3rem 0.75rem;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  color: var(--muted);
+  text-decoration: none;
+}
+.tabs a:hover { color: var(--fg); border-color: var(--line); }
+.tabs a[aria-current="page"] { color: var(--fg); font-weight: 600; background: var(--bg); border-color: var(--line); }
 
 main { max-width: 48rem; margin: 0 auto; padding: 1.25rem; }
 main.wide { max-width: 76rem; }

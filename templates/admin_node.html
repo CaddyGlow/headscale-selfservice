@@ -1,10 +1,11 @@
 {% extends "base.html" %}
+{% import "nav.html" as nav %}
 
 {% block title %}{{ node.device.name }}{% endblock %}
 
 {% block header %}
+{% call nav::tabs(prefix, home, "admin") %}{% endcall %}
 <form class="signout" method="post" action="{{ prefix }}/logout">
-  <a href="{{ home }}">My devices</a>
   <span>{{ display }}</span>
   <input type="hidden" name="csrf" value="{{ csrf }}">
   <button type="submit" class="link">Sign out</button>
@@ -43,6 +44,7 @@
   {% else %}
   <form method="post" action="{{ prefix }}/reauth" class="create-key">
   <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="next" value="admin/nodes/{{ node.device.id }}">
   <p>Changes need a sign-in from the last {{ sign_in_minutes }} minutes. Looking needs none.</p>
   <button type="submit">Sign in again</button>
 </form>

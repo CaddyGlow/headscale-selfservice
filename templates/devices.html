@@ -1,8 +1,9 @@
 {% extends "base.html" %}
+{% import "nav.html" as nav %}
 
 {% block header %}
+{% if admin %}{% call nav::tabs(prefix, home, "devices") %}{% endcall %}{% endif %}
 <form class="signout" method="post" action="{{ prefix }}/logout">
-  {% if admin %}<a href="{{ prefix }}/admin">Administration</a>{% endif %}
   <span>{{ display }}</span>
   <input type="hidden" name="csrf" value="{{ csrf }}">
   <button type="submit" class="link">Sign out</button>
